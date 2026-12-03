@@ -21,7 +21,7 @@ export function sceneWithPendingNarration(scene: Scene): Scene {
 export function sceneForNarrationSynthesis(scene: Scene): Scene {
   return {
     ...scene,
-    actions: scene.actions.map((action: Action) => ({ ...action })),
+    actions: scene.actions?.map((action) => ({ ...action })),
   };
 }
 
@@ -43,12 +43,10 @@ export function narrationFailurePatch(): ScenePatch {
  */
 export function mergeCompletedNarration(current: Scene, generated: Scene): ScenePatch {
   const generatedSpeech = new Map<string, SpeechAction>(
-    generated.actions
-      .filter((action: Action): action is SpeechAction => isSpeech(action))
-      .map((action: SpeechAction) => [action.id, action] as const),
+    (generated.actions ?? []).filter(isSpeech).map((action) => [action.id, action] as const),
   );
   let needsRetry = false;
-  const actions = current.actions.map((action: Action) => {
+  const actions = current.actions?.map((action) => {
     if (!isSpeech(action)) return action;
     const generatedAction = generatedSpeech.get(action.id);
     if (!generatedAction?.audioId) {

@@ -64,7 +64,7 @@ for value in "$ENV_FILE" "$DATA_DIR"; do
   fi
 done
 
-"$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE"
+"$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --quadlet --mode "$MODE" --env-file "$ENV_FILE"
 podman image exists "$APP_IMAGE" || { printf 'Build %s before installing Quadlet.\n' "$APP_IMAGE" >&2; exit 1; }
 if needs_ming; then podman image exists "$MING_IMAGE" || { printf 'Build %s first.\n' "$MING_IMAGE" >&2; exit 1; }; fi
 if needs_qwen; then podman image exists "$QWEN_IMAGE" || { printf 'Build %s first.\n' "$QWEN_IMAGE" >&2; exit 1; }; fi
@@ -77,8 +77,9 @@ for container in sahaya-app sahaya-llama-gemma sahaya-ming3-tts sahaya-qwen3-tts
   fi
 done
 
-mkdir -p "$UNIT_DIR" "$DATA_DIR/app" "$DATA_DIR/cache/huggingface"
-chmod 700 "$UNIT_DIR" "$DATA_DIR" "$DATA_DIR/app"
+# Keep the ownership that the shared app bind mount received from Podman's :U.
+(umask 077; mkdir -p "$UNIT_DIR" "$DATA_DIR/app" "$DATA_DIR/cache/huggingface")
+chmod 700 "$UNIT_DIR" "$DATA_DIR"
 
 # Remove only Sahaya-managed definitions so changing modes cannot leave a stale
 # GPU service enabled. Images, containers, model files and persistent data are

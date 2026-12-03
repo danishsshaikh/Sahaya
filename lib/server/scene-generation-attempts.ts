@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import { nanoid } from 'nanoid';
+import type { CompleteScene } from '@openmaic/generation';
 import type { SceneOutline } from '@/lib/types/generation';
-import type { Scene } from '@/lib/types/stage';
 
 // Single-process authority for the current deployment. The API is deliberately
 // isolated so a shared lease store can replace these maps when Sahaya runs more
@@ -33,7 +33,7 @@ interface SceneContentValue {
 }
 
 interface SceneActionsValue {
-  scene: Scene;
+  scene: CompleteScene;
   previousSpeeches: string[];
 }
 

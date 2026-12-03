@@ -22,7 +22,6 @@ import type {
   GeneratedInteractiveContent,
   GeneratedPBLContent,
 } from '@/lib/types/generation';
-import type { SpeechAction } from '@/lib/types/action';
 import type { PBLContent } from '@/lib/types/stage';
 import { createLogger } from '@/lib/logger';
 import { normalizeLegacyPBLContent } from '@/lib/pbl/legacy/read';
@@ -266,9 +265,9 @@ export async function POST(req: NextRequest) {
       const builtScene = buildCompleteScene(outline, generationContent, actions, stageId);
       if (!builtScene) throw new Error(`Failed to build scene: ${outline.title}`);
       const scene = { ...builtScene, outlineId: outline.id };
-      const previousSpeeches = (scene.actions || [])
-        .filter((action: SpeechAction): action is SpeechAction => action.type === 'speech')
-        .map((action: SpeechAction) => action.text);
+      const previousSpeeches = (scene.actions ?? [])
+        .filter((action) => action.type === 'speech')
+        .map((action) => action.text);
       log.info(
         `Scene assembled successfully: "${outline.title}" — ${scene.actions?.length ?? 0} actions`,
       );

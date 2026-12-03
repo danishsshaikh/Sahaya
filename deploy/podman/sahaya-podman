@@ -28,7 +28,7 @@ Commands:
   build              Build only the images needed by the selected mode
   start              Create networks/directories and start the selected mode
   stop               Stop Sahaya containers without deleting persistent data
-  restart            Restart currently created Sahaya containers
+  restart            Restart existing containers selected by the current mode and switches
   status             Show container and health status
   logs [service]     Follow logs (default: sahaya-app)
   quadlet-install    Install rootless systemd Quadlets for the selected mode
@@ -194,10 +194,6 @@ ensure_network() {
   podman network exists "$name" 2>/dev/null || podman network create "$@" "$name" >/dev/null
 }
 
-remove_container() {
-  podman container exists "$1" 2>/dev/null && podman rm --force "$1" >/dev/null
-}
-
 gpu_args() {
   local device=$1
   GPU_ARGS=(--device "$device" --security-opt label=disable)
@@ -211,7 +207,6 @@ run_ming() {
   model=$(resolve_path "$(env_value MING3_TTS_MODEL_DIR "$ROOT_DIR/.models/ming3-tts")")
   device=$(env_value PODMAN_MING_GPU_DEVICE)
   gpu_args "$device"
-  remove_container sahaya-ming3-tts
   podman run --detach --pull=never --name sahaya-ming3-tts --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias ming3-tts \
     "${GPU_ARGS[@]}" --shm-size 2g \
@@ -236,7 +231,6 @@ run_qwen() {
   model=$(resolve_path "$(env_value QWEN3_TTS_MODEL_DIR "$ROOT_DIR/.models/qwen3-tts")")
   device=$(env_value PODMAN_QWEN_GPU_DEVICE)
   gpu_args "$device"
-  remove_container sahaya-qwen3-tts
   podman run --detach --pull=never --name sahaya-qwen3-tts --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias qwen3-tts \
     "${GPU_ARGS[@]}" --shm-size 2g \
@@ -264,7 +258,6 @@ run_gemma() {
   device=$(env_value PODMAN_GEMMA_GPU_DEVICE)
   image=$(env_value LLAMA_CPP_IMAGE ghcr.io/ggml-org/llama.cpp:server-cuda)
   gpu_args "$device"
-  remove_container sahaya-llama-gemma
   podman run --detach --pull=never --name sahaya-llama-gemma --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias llama-gemma \
     "${GPU_ARGS[@]}" --volume "$model_dir:/models:ro" \
@@ -279,7 +272,6 @@ run_postgres() {
   local password
   password=$(env_value PERSISTENCE_POSTGRES_PASSWORD)
   [[ -n "$password" ]] || { printf 'PERSISTENCE_POSTGRES_PASSWORD is required.\n' >&2; exit 1; }
-  remove_container sahaya-postgres
   podman run --detach --pull=never --name sahaya-postgres --replace --restart=unless-stopped \
     --network "$APP_NETWORK" --network-alias postgres \
     --env POSTGRES_DB=openmaic --env POSTGRES_USER=openmaic --env "POSTGRES_PASSWORD=$password" \
@@ -290,7 +282,6 @@ run_postgres() {
 }
 
 run_render() {
-  remove_container sahaya-render
   podman run --detach --pull=never --name sahaya-render --replace --restart=unless-stopped \
     --network "$RENDER_NETWORK" --network-alias render-service \
     --cap-add NET_ADMIN --memory "$(env_value RENDER_SERVICE_MEMORY_LIMIT 8g)" --shm-size 2g \
@@ -304,7 +295,6 @@ run_app() {
   local bind port
   bind=$(env_value SAHAYA_HTTP_BIND 127.0.0.1)
   port=$(env_value SAHAYA_HTTP_PORT 3000)
-  remove_container sahaya-app
   local args=(
     run --detach --pull=never --name sahaya-app --replace --restart=unless-stopped --init
     --network "$APP_NETWORK" --network "$INFERENCE_NETWORK"
@@ -325,8 +315,9 @@ run_app() {
 start_stack() {
   require_podman
   "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE"
-  mkdir -p "$DATA_DIR/app" "$DATA_DIR/cache/huggingface" "$DATA_DIR/postgres"
-  chmod 700 "$DATA_DIR" "$DATA_DIR/app" "$DATA_DIR/postgres"
+  # Podman's :U mount owns the app and database directories after the first run.
+  (umask 077; mkdir -p "$DATA_DIR/app" "$DATA_DIR/cache/huggingface" "$DATA_DIR/postgres")
+  chmod 700 "$DATA_DIR"
   ensure_network "$APP_NETWORK"
   ensure_network "$INFERENCE_NETWORK" --internal
   if with_video; then ensure_network "$RENDER_NETWORK" --internal; fi
@@ -351,13 +342,20 @@ stop_stack() {
 restart_stack() {
   require_podman
   local found=false name
-  for name in sahaya-postgres sahaya-llama-gemma sahaya-ming3-tts sahaya-qwen3-tts sahaya-render sahaya-app; do
+  local selected=()
+  if with_postgres; then selected+=(sahaya-postgres); fi
+  if needs_gemma; then selected+=(sahaya-llama-gemma); fi
+  if needs_ming; then selected+=(sahaya-ming3-tts); fi
+  if needs_qwen; then selected+=(sahaya-qwen3-tts); fi
+  if with_video; then selected+=(sahaya-render); fi
+  selected+=(sahaya-app)
+  for name in "${selected[@]}"; do
     if podman container exists "$name" 2>/dev/null; then
       podman restart "$name" >/dev/null
       found=true
     fi
   done
-  [[ "$found" == true ]] || { printf 'No Sahaya containers exist; run start first.\n' >&2; exit 1; }
+  [[ "$found" == true ]] || { printf 'No Sahaya containers exist for the selected mode; run start first.\n' >&2; exit 1; }
 }
 
 status_stack() {

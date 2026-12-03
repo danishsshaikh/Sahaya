@@ -6,7 +6,7 @@ wrapper around an external provider and GPU/CDI feature support depends on that 
 
 ## Prerequisites
 
-- Linux with Podman 4.4 or newer; current Podman 5.x is recommended.
+- Linux with Podman 4.4 or newer for the native launcher and Podman 5.2 or newer for the supplied Quadlets.
 - Rootless subuid/subgid configuration and cgroup v2.
 - A user-writable persistent directory.
 - For GPU modes: university-installed NVIDIA driver and NVIDIA Container Toolkit with CDI.
@@ -42,6 +42,7 @@ PODMAN_QWEN_GPU_DEVICE=nvidia.com/gpu=2
 
 These are examples only. Use names actually returned by `nvidia-ctk cdi list`; a stable GPU UUID is
 preferable when the CDI list exposes it. The preflight rejects `nvidia.com/gpu=all`.
+CDI specs using schema 0.7 require Podman 5.1 or newer, even for the native launcher.
 
 To verify visibility inside a container, explicitly pull or pre-approve the configured small CUDA
 probe image, then run:
@@ -201,7 +202,8 @@ journalctl --user -u sahaya-app.service -f
 ```
 
 The installer writes only Sahaya units below `~/.config/containers/systemd/sahaya`, references the
-private `.env` file, and starts the user service. Quadlet requires cgroup v2. Reboot startup before
+private `.env` file, and starts the user service. The model units use `NetworkAlias`, supported since
+Podman 5.2. Quadlet requires cgroup v2. Reboot startup before
 login additionally requires user lingering; only university IT should run
 `loginctl enable-linger <user>` under local policy. Without lingering, services start with the user
 session. Generated Quadlets use explicit CDI devices and never request all GPUs.

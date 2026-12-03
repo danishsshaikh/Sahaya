@@ -59,6 +59,19 @@ describe('scene narration lifecycle', () => {
     expect(failed.narrationError).toContain('Narration is unavailable');
   });
 
+  it('handles a stored scene with omitted playback actions', () => {
+    const current = makeScene();
+    delete current.actions;
+    const generated = sceneForNarrationSynthesis(current);
+
+    expect(generated.actions).toBeUndefined();
+    expect(mergeCompletedNarration(current, generated)).toMatchObject({
+      actions: undefined,
+      narrationStatus: 'completed',
+    });
+    expect(mergeCompletedNarration(makeScene(), generated).narrationStatus).toBe('needs-retry');
+  });
+
   it('merges completed audio without mutating the committed scene working copy', () => {
     const current = sceneWithPendingNarration(makeScene());
     const generated = sceneForNarrationSynthesis(current);

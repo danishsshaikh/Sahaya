@@ -10,10 +10,12 @@ touch "$TEST_DIR/models/gemma/gemma.gguf"
 
 cat >"$TEST_DIR/bin/podman" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${SAHAYA_TEST_TRACE:-}" ]]; then printf '%s\n' "$*" >> "$SAHAYA_TEST_TRACE"; fi
 case "${1:-}" in
-  --version) echo 'podman version 5.4.0' ;;
-  info) echo 'v2' ;;
+  --version) echo "podman version ${SAHAYA_TEST_PODMAN_VERSION:-5.4.0}" ;;
+  info) echo "${SAHAYA_TEST_CGROUPS:-v2}" ;;
   compose) exit 1 ;;
+  container|network) [[ ${2:-} != exists || ${SAHAYA_TEST_EXISTING:-false} == true ]] ;;
   *) exit 0 ;;
 esac
 EOF
@@ -73,3 +75,76 @@ if PATH="$TEST_DIR/bin:$PATH" "$ROOT_DIR/scripts/deployment-preflight.sh" \
 fi
 
 printf 'Deployment preflight tests passed (basic, full CDI, and all-GPU rejection).\n'
+
+preflight() {
+  PATH="$TEST_DIR/bin:$PATH" "$ROOT_DIR/scripts/deployment-preflight.sh" \
+    --runtime podman --mode basic --env-file "$TEST_DIR/basic.env" "$@"
+}
+
+SAHAYA_TEST_PODMAN_VERSION=4.4.0 preflight >/dev/null
+if SAHAYA_TEST_PODMAN_VERSION=4.3.1 preflight >"$TEST_DIR/error" 2>&1; then
+  printf 'Expected the native launcher to reject Podman 4.3.\n' >&2
+  exit 1
+fi
+grep -Fq 'native launcher requires 4.4+' "$TEST_DIR/error"
+SAHAYA_TEST_PODMAN_VERSION=5.2.0 preflight --quadlet >/dev/null
+if SAHAYA_TEST_PODMAN_VERSION=5.1.2 preflight --quadlet >"$TEST_DIR/error" 2>&1; then
+  printf 'Expected Quadlet to reject Podman 5.1.\n' >&2
+  exit 1
+fi
+grep -Fq 'Quadlet units require 5.2+' "$TEST_DIR/error"
+if SAHAYA_TEST_CGROUPS=v1 preflight --quadlet >"$TEST_DIR/error" 2>&1; then
+  printf 'Expected Quadlet to reject cgroup v1.\n' >&2
+  exit 1
+fi
+grep -Fq 'rootless Quadlet requires cgroup v2' "$TEST_DIR/error"
+
+export SAHAYA_TEST_TRACE="$TEST_DIR/podman.log"
+export SAHAYA_TEST_DATA="$TEST_DIR/data"
+export SAHAYA_TEST_CHMOD=$(command -v chmod)
+cat >"$TEST_DIR/bin/chmod" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in
+    "$SAHAYA_TEST_DATA/app"|"$SAHAYA_TEST_DATA/postgres") exit 1 ;;
+  esac
+done
+exec "$SAHAYA_TEST_CHMOD" "$@"
+EOF
+chmod +x "$TEST_DIR/bin/chmod"
+
+launcher() {
+  PATH="$TEST_DIR/bin:$PATH" "$ROOT_DIR/deploy/podman/sahaya-podman" \
+    --mode "$1" --env-file "$TEST_DIR/$2.env" "${@:3}"
+}
+
+launcher basic basic start >/dev/null
+grep -q '^run .*--name sahaya-app .*--replace ' "$SAHAYA_TEST_TRACE"
+touch "$TEST_DIR/data/app/existing-classroom"
+SAHAYA_TEST_EXISTING=true launcher basic basic start >/dev/null
+test -f "$TEST_DIR/data/app/existing-classroom"
+test "$(grep -c '^run .*--name sahaya-app ' "$SAHAYA_TEST_TRACE")" -eq 2
+
+: >"$SAHAYA_TEST_TRACE"
+SAHAYA_TEST_EXISTING=true launcher basic basic restart
+test "$(grep '^restart ' "$SAHAYA_TEST_TRACE")" = 'restart sahaya-app'
+
+printf '%s\n' 'SAHAYA_WITH_POSTGRES=true' 'SAHAYA_WITH_VIDEO=true' >>"$TEST_DIR/full.env"
+: >"$SAHAYA_TEST_TRACE"
+SAHAYA_TEST_EXISTING=true launcher full full restart
+test "$(grep '^restart ' "$SAHAYA_TEST_TRACE")" = "$(printf '%s\n' \
+  'restart sahaya-postgres' 'restart sahaya-llama-gemma' 'restart sahaya-ming3-tts' \
+  'restart sahaya-qwen3-tts' 'restart sahaya-render' 'restart sahaya-app')"
+
+cat >"$TEST_DIR/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$SAHAYA_TEST_TRACE"
+EOF
+printf '%s\n' '#!/bin/sh' 'printf "yes\n"' >"$TEST_DIR/bin/loginctl"
+chmod +x "$TEST_DIR/bin/systemctl" "$TEST_DIR/bin/loginctl"
+XDG_CONFIG_HOME="$TEST_DIR/config" launcher basic basic quadlet-install >/dev/null
+test -f "$TEST_DIR/config/containers/systemd/sahaya/sahaya-app.container"
+test -f "$TEST_DIR/data/app/existing-classroom"
+grep -Fxq 'systemctl --user start sahaya-app.service' "$SAHAYA_TEST_TRACE"
+
+printf 'Podman minimum versions and mocked start, restart and Quadlet installation passed.\n'

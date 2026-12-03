@@ -61,7 +61,6 @@ import {
 import { isStaticVoiceEnabled } from '@/lib/config/feature-flags';
 
 const log = createLogger('SceneGenerator');
-type RuntimeSpeechAction = SpeechAction & { audioInvalidated?: boolean };
 const SCENE_CONTENT_JOB_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_SCENE_CONTENT_JOB_POLL_INTERVAL_MS = 3000;
 
@@ -1352,12 +1351,13 @@ export function useSceneGenerator(options: UseSceneGeneratorOptions = {}) {
                 ) {
                   return false;
                 }
-                const currentScene = store.getState().getSceneById(scene.id);
-                const currentAction = currentScene?.actions.find(
-                  (action: Action) => action.id === generatedAction.id && action.type === 'speech',
-                ) as RuntimeSpeechAction | undefined;
+                const currentActions = store.getState().getSceneById(scene.id)?.actions;
+                const currentAction = currentActions?.find(
+                  (action): action is SpeechAction =>
+                    action.id === generatedAction.id && action.type === 'speech',
+                );
                 if (
-                  !currentScene ||
+                  !currentActions ||
                   !currentAction ||
                   currentAction.text !== generatedAction.text
                 ) {
@@ -1366,7 +1366,7 @@ export function useSceneGenerator(options: UseSceneGeneratorOptions = {}) {
                 if (currentAction.audioId || currentAction.audioInvalidated) {
                   return false;
                 }
-                const actions = currentScene.actions.map((action: Action) =>
+                const actions = currentActions.map((action) =>
                   action.id === generatedAction.id && action.type === 'speech'
                     ? { ...action, audioId }
                     : action,
@@ -1495,7 +1495,7 @@ export function useSceneGenerator(options: UseSceneGeneratorOptions = {}) {
       const resumableStatuses = new Set(['pending', 'queued', 'running']);
       const candidates = state.scenes.flatMap((scene) => {
         if (!scene.narrationStatus || !resumableStatuses.has(scene.narrationStatus)) return [];
-        const missingActions = scene.actions.filter(
+        const missingActions = (scene.actions ?? []).filter(
           (action: Action): action is SpeechAction =>
             action.type === 'speech' && !!action.text && !action.audioId,
         );

@@ -4,6 +4,7 @@ set -uo pipefail
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 RUNTIME=auto
 MODE=basic
+QUADLET=false
 ENV_FILE="$ROOT_DIR/.env"
 errors=0
 warnings=0
@@ -14,6 +15,7 @@ usage() {
     '' \
     '  --runtime auto|docker|podman' \
     '  --mode basic|ming|gemma-ming|full' \
+    '  --quadlet             Check rootless Quadlet requirements' \
     '  --env-file PATH' \
     '' \
     'This command is read-only: it does not pull images, download models, change' \
@@ -29,6 +31,10 @@ while (($#)); do
     --mode)
       MODE=${2:-}
       shift 2
+      ;;
+    --quadlet)
+      QUADLET=true
+      shift
       ;;
     --env-file)
       ENV_FILE=${2:-}
@@ -142,6 +148,10 @@ if [[ "$RUNTIME" == auto ]]; then
   fi
 fi
 
+if [[ "$QUADLET" == true && "$RUNTIME" != podman ]]; then
+  fail 'Quadlet requires the Podman runtime.'
+fi
+
 case "$RUNTIME" in
   podman)
     if command -v podman >/dev/null 2>&1; then
@@ -153,8 +163,10 @@ case "$RUNTIME" in
         podman_major=${podman_version%%.*}
         podman_minor=${podman_version#*.}
         podman_minor=${podman_minor%%.*}
-        if ((podman_major < 4 || (podman_major == 4 && podman_minor < 4))); then
-          fail "Podman $podman_version is too old; Sahaya requires 4.4+ and recommends current 5.x."
+        if [[ "$QUADLET" == true ]] && ((podman_major < 5 || (podman_major == 5 && podman_minor < 2))); then
+          fail "Podman $podman_version is too old; Sahaya's Quadlet units require 5.2+ for NetworkAlias."
+        elif ((podman_major < 4 || (podman_major == 4 && podman_minor < 4))); then
+          fail "Podman $podman_version is too old; Sahaya's native launcher requires 4.4+."
         else
           ok "Podman found: $podman_version_text"
         fi
@@ -162,6 +174,8 @@ case "$RUNTIME" in
       cgroups=$(podman info --format '{{.Host.CgroupsVersion}}' 2>/dev/null || true)
       if [[ "$cgroups" == v2 ]]; then
         ok 'Podman uses cgroup v2 (required for Quadlet).'
+      elif [[ "$QUADLET" == true ]]; then
+        fail "Podman cgroup version is '${cgroups:-unknown}'; rootless Quadlet requires cgroup v2."
       else
         warn "Podman cgroup version is '${cgroups:-unknown}'; rootless Quadlet requires cgroup v2."
       fi
