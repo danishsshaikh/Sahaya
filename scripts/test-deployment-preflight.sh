@@ -11,9 +11,13 @@ touch "$TEST_DIR/models/gemma/gemma.gguf"
 cat >"$TEST_DIR/bin/podman" <<'EOF'
 #!/usr/bin/env bash
 if [[ -n "${SAHAYA_TEST_TRACE:-}" ]]; then printf '%s\n' "$*" >> "$SAHAYA_TEST_TRACE"; fi
+if [[ ${1:-} == --runtime ]]; then
+  [[ $2 != missing-runtime ]] || exit 1
+  shift 2
+fi
 case "${1:-}" in
   --version) echo "podman version ${SAHAYA_TEST_PODMAN_VERSION:-5.4.0}" ;;
-  info) echo "${SAHAYA_TEST_CGROUPS:-v2}" ;;
+  info) echo "${SAHAYA_TEST_CGROUPS:-v2}|true|/usr/bin/runc|${SAHAYA_TEST_CONTROLLERS-memory pids}" ;;
   compose) exit 1 ;;
   container|network) [[ ${2:-} != exists || ${SAHAYA_TEST_EXISTING:-false} == true ]] ;;
   *) exit 0 ;;
@@ -148,3 +152,73 @@ test -f "$TEST_DIR/data/app/existing-classroom"
 grep -Fxq 'systemctl --user start sahaya-app.service' "$SAHAYA_TEST_TRACE"
 
 printf 'Podman minimum versions and mocked start, restart and Quadlet installation passed.\n'
+
+cat "$TEST_DIR/basic.env" >"$TEST_DIR/limited.env"
+cat >>"$TEST_DIR/limited.env" <<'EOF'
+SAHAYA_PODMAN_RUNTIME=runc
+SAHAYA_MEMORY_LIMIT=2g
+SAHAYA_PIDS_LIMIT=512
+MING3_TTS_BASE_URL=https://ming.example.test
+QWEN3_TTS_BASE_URL=
+RENDER_SERVICE_URL=https://render.example.test
+NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=true
+NEXT_PUBLIC_FEATURE_DETERMINISTIC_INTERACTIVES=
+EOF
+
+: >"$SAHAYA_TEST_TRACE"
+launcher basic limited start >/dev/null
+app_run=$(grep '^--runtime runc run ' "$SAHAYA_TEST_TRACE")
+[[ "$app_run" == *'--memory=2g --pids-limit=512 '* ]]
+[[ "$app_run" == *'--env QWEN3_TTS_BASE_URL=http://qwen3-tts:8771 '* ]]
+[[ "$app_run" != *'--env MING3_TTS_BASE_URL='* && "$app_run" != *'--env RENDER_SERVICE_URL='* ]]
+launcher basic limited build
+grep -Eq '^--runtime runc build .*--build-arg NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=true --build-arg NEXT_PUBLIC_FEATURE_DETERMINISTIC_INTERACTIVES= ' "$SAHAYA_TEST_TRACE"
+launcher basic basic build
+grep -Eq '^build --tag localhost/sahaya-app:local ' "$SAHAYA_TEST_TRACE"
+
+XDG_CONFIG_HOME="$TEST_DIR/config" launcher basic limited quadlet-install >/dev/null
+unit="$TEST_DIR/config/containers/systemd/sahaya/sahaya-app.container"
+grep -Fxq 'GlobalArgs=--runtime=runc' "$unit"
+grep -Fxq "Volume=$TEST_DIR/data/app:/app/data:U,z" "$unit"
+grep -Fxq 'Notify=healthy' "$unit"
+grep -Fxq 'PodmanArgs=--memory=2g --pids-limit=512' "$unit"
+grep -Fxq 'Environment=QWEN3_TTS_BASE_URL=http://qwen3-tts:8771' "$unit"
+! grep -q '^Environment=\(MING3_TTS_BASE_URL\|RENDER_SERVICE_URL\)=' "$unit"
+
+printf '%s\n' 'SAHAYA_CPU_LIMIT=1.5' >>"$TEST_DIR/limited.env"
+: >"$SAHAYA_TEST_TRACE"
+if launcher basic limited start >"$TEST_DIR/error" 2>&1; then
+  printf '%s\n' 'Expected startup to fail when the CPU controller was not delegated.' >&2
+  exit 1
+fi
+grep -Fq "requires cgroup v2 and the 'cpu' controller" "$TEST_DIR/error"
+! grep -q ' run ' "$SAHAYA_TEST_TRACE"
+
+SAHAYA_TEST_CONTROLLERS='cpu memory pids' launcher basic limited start >/dev/null
+grep -q -- '--cpus=1.5 --memory=2g --pids-limit=512' "$SAHAYA_TEST_TRACE"
+if SAHAYA_TEST_CGROUPS=v1 launcher basic limited preflight >"$TEST_DIR/error" 2>&1; then exit 1; fi
+grep -Fq "requires cgroup v2 and the 'memory' controller" "$TEST_DIR/error"
+
+printf '%s\n' 'SAHAYA_CPU_LIMIT=0' >>"$TEST_DIR/limited.env"
+if launcher basic limited preflight >"$TEST_DIR/error" 2>&1; then exit 1; fi
+grep -Fq 'SAHAYA_CPU_LIMIT must be a positive core count' "$TEST_DIR/error"
+
+printf '%s\n' 'SAHAYA_CPU_LIMIT=' 'SAHAYA_PODMAN_RUNTIME=missing-runtime' >>"$TEST_DIR/limited.env"
+if launcher basic limited preflight >"$TEST_DIR/error" 2>&1; then exit 1; fi
+grep -Fq 'Podman info failed with the selected runtime' "$TEST_DIR/error"
+
+printf '%s\n' 'SAHAYA_WITH_VIDEO=true' >>"$TEST_DIR/basic.env"
+if SAHAYA_TEST_CONTROLLERS=pids launcher basic basic preflight >"$TEST_DIR/error" 2>&1; then exit 1; fi
+grep -Fq "requires cgroup v2 and the 'memory' controller" "$TEST_DIR/error"
+if XDG_CONFIG_HOME="$TEST_DIR/config" launcher basic basic quadlet-install >"$TEST_DIR/error" 2>&1; then exit 1; fi
+grep -Fq 'Quadlet does not manage the bundled renderer or PostgreSQL' "$TEST_DIR/error"
+
+printf '%s\n' 'Runtime override, delegation checks, public build and endpoint propagation passed.'
+
+printf '%s\n' 'RENDER_CHUNK_EXECUTION=true' 'RENDER_CHUNK_WORKERS=2' >>"$TEST_DIR/basic.env"
+launcher basic basic start >/dev/null
+renderer_run=$(grep '^run .*--name sahaya-render ' "$SAHAYA_TEST_TRACE")
+[[ "$renderer_run" == *'--cap-add NET_ADMIN --memory 8g'* ]]
+[[ "$renderer_run" == *'--env RENDER_CHUNK_EXECUTION=true --env RENDER_CHUNK_WORKERS=2 '* ]]
+[[ "$renderer_run" != *'--env-file '* ]]
+printf '%s\n' 'Native renderer receives its supported configuration without app credentials.'

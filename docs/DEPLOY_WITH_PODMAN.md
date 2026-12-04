@@ -1,5 +1,7 @@
 # Deploy Sahaya with Podman
 
+For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#native-rootless-podman).
+
 This is the first-class path for a university Linux server that already uses Podman. Docker and a
 Compose provider are not required. Sahaya uses native Podman commands because `podman compose` is a
 wrapper around an external provider and GPU/CDI feature support depends on that provider.
@@ -72,12 +74,14 @@ Containers do not download checkpoints at startup. Prepare the selected models f
 mkdir -p .models/sources .models/gemma .models/ming3-tts .models/qwen3-tts
 
 git clone https://github.com/inclusionAI/Ming-3.0-tts.git .models/sources/ming3-tts
-git -C .models/sources/ming3-tts checkout <reviewed-commit>
-hf download inclusionAI/Ming-3.0-tts-0.5b --local-dir .models/ming3-tts
+git -C .models/sources/ming3-tts checkout --detach "${MING_SOURCE_REV:?set the reviewed source commit}"
+hf download inclusionAI/Ming-3.0-tts-0.5b \
+  --revision "${MING_WEIGHT_REV:?set the approved weight revision}" --local-dir .models/ming3-tts
 
 git clone https://github.com/QwenLM/Qwen3-TTS.git .models/sources/qwen3-tts
-git -C .models/sources/qwen3-tts checkout <reviewed-commit>
-hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base --local-dir .models/qwen3-tts
+git -C .models/sources/qwen3-tts checkout --detach "${QWEN_SOURCE_REV:?set the reviewed source commit}"
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base \
+  --revision "${QWEN_WEIGHT_REV:?set the approved weight revision}" --local-dir .models/qwen3-tts
 ```
 
 Place an authorized Gemma GGUF in `.models/gemma` and set `GEMMA_GGUF_FILE`. Check each upstream

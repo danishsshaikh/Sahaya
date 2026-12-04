@@ -33,7 +33,7 @@ services:
         - NEXT_PUBLIC_FEATURE_CLASSROOM_IMPORT=${NEXT_PUBLIC_FEATURE_CLASSROOM_IMPORT:-}
         - NEXT_PUBLIC_FEATURE_WHITEBOARD=${NEXT_PUBLIC_FEATURE_WHITEBOARD:-}
         - NEXT_PUBLIC_FEATURE_INTERACTIVE_SCENES=${NEXT_PUBLIC_FEATURE_INTERACTIVE_SCENES:-}
-        - NEXT_PUBLIC_FEATURE_DETERMINISTIC_INTERACTIVES=${NEXT_PUBLIC_FEATURE_DETERMINISTIC_INTERACTIVES:-}
+        - NEXT_PUBLIC_FEATURE_DETERMINISTIC_INTERACTIVES=${NEXT_PUBLIC_FEATURE_DETERMINISTIC_INTERACTIVES-true}
         - NEXT_PUBLIC_FEATURE_DISCUSSION_SCENES=${NEXT_PUBLIC_FEATURE_DISCUSSION_SCENES:-}
         - NEXT_PUBLIC_FEATURE_WORKSPACE_SCENES=${NEXT_PUBLIC_FEATURE_WORKSPACE_SCENES:-}
         - NEXT_PUBLIC_FEATURE_FLOW_SCENES=${NEXT_PUBLIC_FEATURE_FLOW_SCENES:-}
@@ -45,18 +45,14 @@ services:
       # Docker Compose reads .env for ${...} interpolation (including the
       # NEXT_PUBLIC build arguments above). .env.local remains a runtime-only
       # compatibility override for existing non-Docker installations.
-      - path: .env
+      - path: ${SAHAYA_ENV_FILE:-.env}
         required: false
       - path: .env.local
         required: false
     environment:
-      # Point the app at the render service when it's running. This wins over any
-      # RENDER_SERVICE_URL in .env.local; the service only starts under the
-      # "video-export" profile. The app's capability check probes the service's
-      # /health, so if the profile is off (service absent) the app reports the
-      # MP4 export disabled and degrades to the ZIP-download path — this URL
-      # being set does not, by itself, advertise a working render.
-      - RENDER_SERVICE_URL=http://render-service:9000
+      # Set remote endpoints in .env (or the Compose interpolation environment).
+      # The capability probe still requires a healthy renderer for MP4 export.
+      - RENDER_SERVICE_URL=${RENDER_SERVICE_URL:-http://render-service:9000}
       # Keep every server-owned recording/artifact beneath the durable volume.
       - OPENMAIC_AUTH_DATA_DIR=/app/data/auth
       - VOICE_CLONING_STORAGE_DIR=/app/data/voice-cloning
@@ -64,8 +60,8 @@ services:
       # Container loopback is the app container, not the host or an inference
       # container. These stable DNS names are safe even while their opt-in
       # profiles are stopped; feature gates still control availability.
-      - MING3_TTS_BASE_URL=http://ming3-tts:8773
-      - QWEN3_TTS_BASE_URL=http://qwen3-tts:8771
+      - MING3_TTS_BASE_URL=${MING3_TTS_BASE_URL:-http://ming3-tts:8773}
+      - QWEN3_TTS_BASE_URL=${QWEN3_TTS_BASE_URL:-http://qwen3-tts:8771}
     networks:
       - default # outbound internet (LLM/media provider APIs, etc.)
       - render # reach the render service over the isolated network
@@ -145,7 +141,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['${GEMMA_GPU_DEVICE:-0}']
+              device_ids: ['${GEMMA_GPU_DEVICE:-unconfigured}']
               capabilities: [gpu]
     restart: unless-stopped
 
@@ -198,7 +194,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['${MING3_GPU_DEVICE:-0}']
+              device_ids: ['${MING3_GPU_DEVICE:-unconfigured}']
               capabilities: [gpu]
     shm_size: 2gb
     restart: unless-stopped
@@ -254,7 +250,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['${QWEN3_TTS_GPU_DEVICE:-0}']
+              device_ids: ['${QWEN3_TTS_GPU_DEVICE:-unconfigured}']
               capabilities: [gpu]
     shm_size: 2gb
     restart: unless-stopped
@@ -278,8 +274,8 @@ services:
       - video-export
     expose:
       - '9000'
-    # Required for the entrypoint's iptables egress lockdown. Without it the
-    # service still boots, but logs a warning and does NOT block Chromium egress.
+    # Required for the entrypoint's iptables egress lockdown. With lockdown
+    # enabled, the service refuses to start if the firewall rules fail.
     cap_add:
       - NET_ADMIN
     environment:

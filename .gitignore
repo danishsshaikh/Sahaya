@@ -75,6 +75,7 @@ next-env.d.ts
 
 # docs
 /docs/*
+!/docs/DEPLOYMENT.md
 !/docs/GETTING_STARTED.md
 !/docs/DEPLOY_WITH_DOCKER.md
 !/docs/DEPLOY_WITH_PODMAN.md

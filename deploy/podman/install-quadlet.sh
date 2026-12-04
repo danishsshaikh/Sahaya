@@ -21,25 +21,15 @@ done
 
 command -v podman >/dev/null 2>&1 || { printf 'Podman is required.\n' >&2; exit 1; }
 command -v systemctl >/dev/null 2>&1 || { printf 'systemd user services are required for Quadlet.\n' >&2; exit 1; }
+systemctl --user show-environment >/dev/null || { printf 'An active systemd user manager is required.\n' >&2; exit 1; }
 [[ -f "$ENV_FILE" ]] || { printf 'Environment file not found: %s\n' "$ENV_FILE" >&2; exit 1; }
-
-env_value() {
-  local key=$1 default_value=${2:-} line value
-  line=$(grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n 1 || true)
-  if [[ -z "$line" ]]; then printf '%s' "$default_value"; return; fi
-  value=${line#*=}
-  value=${value%$'\r'}
-  if [[ ${#value} -ge 2 && ${value:0:1} == '"' && ${value: -1} == '"' ]]; then
-    value=${value:1:${#value}-2}
-  elif [[ ${#value} -ge 2 && ${value:0:1} == "'" && ${value: -1} == "'" ]]; then
-    value=${value:1:${#value}-2}
-  fi
-  printf '%s' "$value"
-}
 
 resolve_path() {
   if [[ "$1" == /* ]]; then printf '%s' "$1"; else printf '%s/%s' "$ROOT_DIR" "${1#./}"; fi
 }
+
+source "$ROOT_DIR/deploy/podman/options.sh"
+ENV_FILE=$(cd "$(dirname "$ENV_FILE")" && pwd)/$(basename "$ENV_FILE")
 
 DATA_DIR=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")}")
 MODE=${MODE:-$(env_value SAHAYA_MODE basic)}
@@ -57,14 +47,28 @@ quadlet_gpu_args() {
   fi
 }
 
-for value in "$ENV_FILE" "$DATA_DIR"; do
-  if [[ "$value" == *$'\n'* || "$value" == *'%'* || "$value" == *'"'* ]]; then
-    printf 'Quadlet paths may not contain a newline, percent sign, or double quote: %s\n' "$value" >&2
+llama_image=$(env_value LLAMA_CPP_IMAGE ghcr.io/ggml-org/llama.cpp:server-cuda)
+for value in "$ENV_FILE" "$DATA_DIR" "$APP_IMAGE" "$MING_IMAGE" "$QWEN_IMAGE" "$llama_image" \
+  "$(env_value GEMMA_MODEL_DIR)" "$(env_value GEMMA_GGUF_FILE)" \
+  "$(env_value MING3_TTS_MODEL_DIR)" "$(env_value QWEN3_TTS_MODEL_DIR)" \
+  "$(env_value SAHAYA_HTTP_BIND)" "$(env_value GEMMA_GPU_LAYERS)" "$(env_value GEMMA_CONTEXT_SIZE)" \
+  "$(env_value MING3_TTS_CONDITIONING_MODE)" "$(env_value QWEN3_TTS_ATTENTION_IMPLEMENTATION)" \
+  "$(env_value QWEN3_TTS_QUEUE_WAIT_SECONDS)" "$(env_value QWEN3_TTS_MAX_PENDING)" \
+  "$(env_value QWEN3_TTS_SYNTHESIS_DEADLINE_SECONDS)" "$(env_value QWEN3_TTS_RESPONSE_GRACE_SECONDS)" \
+  "$(env_value QWEN3_TTS_MAX_NEW_TOKENS)"; do
+  if [[ "$value" == *$'\n'* || "$value" == *'%'* || "$value" == *'"'* || "$value" == *'\'* ]]; then
+    printf '%s\n' 'Quadlet paths and settings may not contain newlines, percent signs, quotes or backslashes.' >&2
     exit 1
   fi
 done
 
-"$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --quadlet --mode "$MODE" --env-file "$ENV_FILE"
+"$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --quadlet --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR"
+load_podman_options
+runtime_setting=
+if [[ -n "$PODMAN_OCI_RUNTIME" ]]; then runtime_setting="GlobalArgs=--runtime=$PODMAN_OCI_RUNTIME"; fi
+app_limit_setting=
+if [[ -n "${PODMAN_APP_LIMITS[*]:-}" ]]; then app_limit_setting="PodmanArgs=${PODMAN_APP_LIMITS[*]}"; fi
+if needs_gemma; then podman image exists "$llama_image" || { printf 'Pull the approved image %s first.\n' "$llama_image" >&2; exit 1; }; fi
 podman image exists "$APP_IMAGE" || { printf 'Build %s before installing Quadlet.\n' "$APP_IMAGE" >&2; exit 1; }
 if needs_ming; then podman image exists "$MING_IMAGE" || { printf 'Build %s first.\n' "$MING_IMAGE" >&2; exit 1; }; fi
 if needs_qwen; then podman image exists "$QWEN_IMAGE" || { printf 'Build %s first.\n' "$QWEN_IMAGE" >&2; exit 1; }; fi
@@ -117,17 +121,20 @@ Wants=$wants
 [Container]
 ContainerName=sahaya-app
 Image=$APP_IMAGE
+Pull=never
+$runtime_setting
 EnvironmentFile="$ENV_FILE"
 Environment=OPENMAIC_AUTH_DATA_DIR=/app/data/auth
 Environment=VOICE_CLONING_STORAGE_DIR=/app/data/voice-cloning
 Environment=TEACHING_VOICE_JOB_ARTIFACT_DIR=/app/data/voice-cloning/teaching-voice-job-artifacts-v1
-Environment=MING3_TTS_BASE_URL=http://ming3-tts:8773
-Environment=QWEN3_TTS_BASE_URL=http://qwen3-tts:8771
+$(container_endpoint_defaults | sed 's/^/Environment=/')
+$app_limit_setting
 Network=sahaya-app.network
 Network=sahaya-inference.network
 PublishPort=$bind:$port:3000
-Volume="$DATA_DIR/app:/app/data:U,z"
+Volume=$DATA_DIR/app:/app/data:U,z
 RunInit=true
+Notify=healthy
 HealthCmd=wget -q -O /dev/null http://127.0.0.1:3000/api/health
 HealthInterval=15s
 HealthTimeout=5s
@@ -146,7 +153,6 @@ if needs_gemma; then
   gemma_dir=$(resolve_path "$(env_value GEMMA_MODEL_DIR "$ROOT_DIR/.models/gemma")")
   gemma_file=$(env_value GEMMA_GGUF_FILE gemma.gguf)
   gemma_device=$(env_value PODMAN_GEMMA_GPU_DEVICE)
-  llama_image=$(env_value LLAMA_CPP_IMAGE ghcr.io/ggml-org/llama.cpp:server-cuda)
   cat >"$UNIT_DIR/sahaya-gemma.container" <<EOF
 [Unit]
 Description=Sahaya Gemma llama.cpp service
@@ -156,12 +162,14 @@ Requires=sahaya-inference-network.service
 [Container]
 ContainerName=sahaya-llama-gemma
 Image=$llama_image
+Pull=never
+$runtime_setting
 Network=sahaya-inference.network
 NetworkAlias=llama-gemma
 PodmanArgs=$(quadlet_gpu_args "$gemma_device")
 SecurityLabelDisable=true
-Volume="$gemma_dir:/models:ro"
-Exec=--model /models/$gemma_file --host 0.0.0.0 --port 8080 --n-gpu-layers $(env_value GEMMA_GPU_LAYERS 99) --ctx-size $(env_value GEMMA_CONTEXT_SIZE 8192)
+Volume=$gemma_dir:/models:ro
+Exec=--model "/models/$gemma_file" --host 0.0.0.0 --port 8080 --n-gpu-layers $(env_value GEMMA_GPU_LAYERS 99) --ctx-size $(env_value GEMMA_CONTEXT_SIZE 8192)
 HealthCmd=curl --fail --silent http://127.0.0.1:8080/health
 HealthInterval=15s
 HealthTimeout=5s
@@ -189,6 +197,8 @@ Requires=sahaya-inference-network.service
 [Container]
 ContainerName=sahaya-ming3-tts
 Image=$MING_IMAGE
+Pull=never
+$runtime_setting
 Network=sahaya-inference.network
 NetworkAlias=ming3-tts
 PodmanArgs=$(quadlet_gpu_args "$ming_device")
@@ -203,9 +213,9 @@ Environment=MING3_TTS_REFERENCE_ROOT=/app/data/voice-cloning
 Environment=MING3_TTS_EMBEDDING_ROOT=/app/data/voice-cloning/.ming3-speaker-embeddings
 Environment=MING3_TTS_CONDITIONING_MODE=$(env_value MING3_TTS_CONDITIONING_MODE acoustic-reference)
 Environment=MING3_TTS_DEVICE=cuda:0
-Volume="$ming_model:/models/ming3-tts:ro"
-Volume="$DATA_DIR/app:/app/data:z"
-Volume="$DATA_DIR/cache/huggingface:/cache/huggingface:z"
+Volume=$ming_model:/models/ming3-tts:ro
+Volume=$DATA_DIR/app:/app/data:z
+Volume=$DATA_DIR/cache/huggingface:/cache/huggingface:z
 HealthCmd=python -c "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8773/health'))['ok']"
 HealthInterval=20s
 HealthTimeout=10s
@@ -233,6 +243,8 @@ Requires=sahaya-inference-network.service
 [Container]
 ContainerName=sahaya-qwen3-tts
 Image=$QWEN_IMAGE
+Pull=never
+$runtime_setting
 Network=sahaya-inference.network
 NetworkAlias=qwen3-tts
 PodmanArgs=$(quadlet_gpu_args "$qwen_device")
@@ -250,9 +262,9 @@ Environment=QWEN3_TTS_MAX_PENDING=$(env_value QWEN3_TTS_MAX_PENDING 64)
 Environment=QWEN3_TTS_SYNTHESIS_DEADLINE_SECONDS=$(env_value QWEN3_TTS_SYNTHESIS_DEADLINE_SECONDS 165)
 Environment=QWEN3_TTS_RESPONSE_GRACE_SECONDS=$(env_value QWEN3_TTS_RESPONSE_GRACE_SECONDS 5)
 Environment=QWEN3_TTS_MAX_NEW_TOKENS=$(env_value QWEN3_TTS_MAX_NEW_TOKENS 512)
-Volume="$qwen_model:/models/qwen3-tts:ro"
-Volume="$DATA_DIR/app:/app/data:ro,z"
-Volume="$DATA_DIR/cache/huggingface:/cache/huggingface:z"
+Volume=$qwen_model:/models/qwen3-tts:ro
+Volume=$DATA_DIR/app:/app/data:ro,z
+Volume=$DATA_DIR/cache/huggingface:/cache/huggingface:z
 HealthCmd=python -c "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8771/health'))['ok']"
 HealthInterval=20s
 HealthTimeout=10s

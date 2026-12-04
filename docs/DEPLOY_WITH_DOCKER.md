@@ -1,11 +1,13 @@
 # Deploy Sahaya with Docker
 
+For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#docker-compose).
+
 Docker remains the simplest option for a developer workstation or institution already operating
 Docker Engine. It is independent of the Podman deployment.
 
 ## Prerequisites
 
-- Docker Engine with Compose v2.
+- Docker Engine with BuildKit/Buildx and Compose 2.24 or newer.
 - For optional GPU profiles: an NVIDIA driver, NVIDIA Container Toolkit, and an explicitly allocated
   device visible to Docker.
 - Model files and pinned upstream source checkouts for every selected local model.

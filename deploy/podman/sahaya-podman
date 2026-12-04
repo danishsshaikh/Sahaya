@@ -64,28 +64,11 @@ done
 COMMAND=${1:-}
 shift || true
 
-env_value() {
-  local key=$1 default_value=${2:-} line value
-  line=$(grep -E "^[[:space:]]*${key}=" "$ENV_FILE" 2>/dev/null | tail -n 1 || true)
-  if [[ -z "$line" ]]; then
-    printf '%s' "$default_value"
-    return
-  fi
-  value=${line#*=}
-  value=${value%$'\r'}
-  if [[ ${#value} -ge 2 ]]; then
-    if [[ ${value:0:1} == '"' && ${value: -1} == '"' ]]; then
-      value=${value:1:${#value}-2}
-    elif [[ ${value:0:1} == "'" && ${value: -1} == "'" ]]; then
-      value=${value:1:${#value}-2}
-    fi
-  fi
-  printf '%s' "$value"
-}
-
 resolve_path() {
   if [[ "$1" == /* ]]; then printf '%s' "$1"; else printf '%s/%s' "$ROOT_DIR" "${1#./}"; fi
 }
+
+source "$ROOT_DIR/deploy/podman/options.sh"
 
 DATA_DIR=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")}")
 MODE=${MODE:-$(env_value SAHAYA_MODE basic)}
@@ -99,13 +82,19 @@ with_video() { [[ $(env_value SAHAYA_WITH_VIDEO false) == true ]]; }
 
 require_podman() {
   command -v podman >/dev/null 2>&1 || {
-    printf 'Podman is required. See docs/DEPLOY_WITH_PODMAN.md.\n' >&2
+    printf 'Podman is required. See docs/DEPLOYMENT.md.\n' >&2
     exit 1
   }
 }
 
 gpu_check() {
   require_podman
+  if [[ "$MODE" == basic ]]; then
+    printf 'Mode %s does not select a GPU service.\n' "$MODE"
+    return
+  fi
+  "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR"
+  load_podman_options
   local image device label label_device
   image=$(env_value NVIDIA_CUDA_PROBE_IMAGE docker.io/nvidia/cuda:12.4.1-base-ubuntu22.04)
   if ! podman image exists "$image"; then
@@ -116,12 +105,12 @@ gpu_check() {
   if needs_gemma; then checks+=("Gemma:$(env_value PODMAN_GEMMA_GPU_DEVICE)"); fi
   if needs_ming; then checks+=("Ming:$(env_value PODMAN_MING_GPU_DEVICE)"); fi
   if needs_qwen; then checks+=("Qwen:$(env_value PODMAN_QWEN_GPU_DEVICE)"); fi
-  ((${#checks[@]} > 0)) || { printf 'Mode %s does not select a GPU service.\n' "$MODE"; return; }
   for label_device in "${checks[@]}"; do
     label=${label_device%%:*}
     device=${label_device#*:}
     printf 'Checking %s device %s\n' "$label" "$device"
-    podman run --rm --pull=never --device "$device" --security-opt label=disable "$image" nvidia-smi -L
+    gpu_args "$device"
+    podman_with_runtime run --rm --pull=never "${GPU_ARGS[@]}" "$image" nvidia-smi -L
   done
 }
 
@@ -149,21 +138,22 @@ public_build_args() {
   BUILD_ARGS=()
   for key in "${keys[@]}"; do
     value=$(env_value "$key")
-    [[ -n "$value" ]] && BUILD_ARGS+=(--build-arg "$key=$value")
+    if env_present "$key"; then BUILD_ARGS+=(--build-arg "$key=$value"); fi
   done
 }
 
 build_images() {
   require_podman
   [[ -f "$ENV_FILE" ]] || { printf 'Missing %s\n' "$ENV_FILE" >&2; exit 1; }
+  load_podman_options
   public_build_args
-  podman build "${BUILD_ARGS[@]}" --tag "$APP_IMAGE" --file "$ROOT_DIR/Dockerfile" "$ROOT_DIR"
+  podman_with_runtime build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --tag "$APP_IMAGE" --file "$ROOT_DIR/Dockerfile" "$ROOT_DIR"
 
   if needs_ming; then
     local source base
     source=$(resolve_path "$(env_value MING3_TTS_SOURCE_DIR "$ROOT_DIR/.models/sources/ming3-tts")")
     base=$(env_value TTS_CUDA_BASE_IMAGE pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime)
-    podman build --tag "$MING_IMAGE" \
+    podman_with_runtime build --tag "$MING_IMAGE" \
       --build-arg "TTS_CUDA_BASE_IMAGE=$base" \
       --build-context "ming-source=$source" \
       --file "$ROOT_DIR/services/ming3-tts/Dockerfile" "$ROOT_DIR"
@@ -173,19 +163,19 @@ build_images() {
     local source base
     source=$(resolve_path "$(env_value QWEN3_TTS_SOURCE_DIR "$ROOT_DIR/.models/sources/qwen3-tts")")
     base=$(env_value TTS_CUDA_BASE_IMAGE pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime)
-    podman build --tag "$QWEN_IMAGE" \
+    podman_with_runtime build --tag "$QWEN_IMAGE" \
       --build-arg "TTS_CUDA_BASE_IMAGE=$base" \
       --build-context "qwen-source=$source" \
       --file "$ROOT_DIR/services/qwen3-tts/Dockerfile" "$ROOT_DIR"
   fi
 
   if with_video; then
-    podman build --tag "$RENDER_IMAGE" --file "$ROOT_DIR/render-service/Dockerfile" "$ROOT_DIR/render-service"
+    podman_with_runtime build --tag "$RENDER_IMAGE" --file "$ROOT_DIR/render-service/Dockerfile" "$ROOT_DIR/render-service"
   fi
   if needs_gemma; then
     podman pull "$(env_value LLAMA_CPP_IMAGE ghcr.io/ggml-org/llama.cpp:server-cuda)"
   fi
-  if with_postgres; then podman pull postgres:16; fi
+  if with_postgres; then podman pull docker.io/library/postgres:16; fi
 }
 
 ensure_network() {
@@ -207,7 +197,7 @@ run_ming() {
   model=$(resolve_path "$(env_value MING3_TTS_MODEL_DIR "$ROOT_DIR/.models/ming3-tts")")
   device=$(env_value PODMAN_MING_GPU_DEVICE)
   gpu_args "$device"
-  podman run --detach --pull=never --name sahaya-ming3-tts --replace --restart=unless-stopped \
+  podman_with_runtime run --detach --pull=never --name sahaya-ming3-tts --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias ming3-tts \
     "${GPU_ARGS[@]}" --shm-size 2g \
     --env HF_HOME=/cache/huggingface \
@@ -231,7 +221,7 @@ run_qwen() {
   model=$(resolve_path "$(env_value QWEN3_TTS_MODEL_DIR "$ROOT_DIR/.models/qwen3-tts")")
   device=$(env_value PODMAN_QWEN_GPU_DEVICE)
   gpu_args "$device"
-  podman run --detach --pull=never --name sahaya-qwen3-tts --replace --restart=unless-stopped \
+  podman_with_runtime run --detach --pull=never --name sahaya-qwen3-tts --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias qwen3-tts \
     "${GPU_ARGS[@]}" --shm-size 2g \
     --env HF_HOME=/cache/huggingface --env HF_HUB_OFFLINE=1 --env TRANSFORMERS_OFFLINE=1 \
@@ -258,7 +248,7 @@ run_gemma() {
   device=$(env_value PODMAN_GEMMA_GPU_DEVICE)
   image=$(env_value LLAMA_CPP_IMAGE ghcr.io/ggml-org/llama.cpp:server-cuda)
   gpu_args "$device"
-  podman run --detach --pull=never --name sahaya-llama-gemma --replace --restart=unless-stopped \
+  podman_with_runtime run --detach --pull=never --name sahaya-llama-gemma --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias llama-gemma \
     "${GPU_ARGS[@]}" --volume "$model_dir:/models:ro" \
     --health-cmd 'curl --fail --silent http://127.0.0.1:8080/health' \
@@ -272,27 +262,35 @@ run_postgres() {
   local password
   password=$(env_value PERSISTENCE_POSTGRES_PASSWORD)
   [[ -n "$password" ]] || { printf 'PERSISTENCE_POSTGRES_PASSWORD is required.\n' >&2; exit 1; }
-  podman run --detach --pull=never --name sahaya-postgres --replace --restart=unless-stopped \
+  POSTGRES_PASSWORD="$password" podman_with_runtime run --detach --pull=never --name sahaya-postgres --replace --restart=unless-stopped \
     --network "$APP_NETWORK" --network-alias postgres \
-    --env POSTGRES_DB=openmaic --env POSTGRES_USER=openmaic --env "POSTGRES_PASSWORD=$password" \
+    --env POSTGRES_DB=openmaic --env POSTGRES_USER=openmaic --env POSTGRES_PASSWORD \
     --volume "$DATA_DIR/postgres:/var/lib/postgresql/data:U,Z" \
     --health-cmd 'pg_isready -U openmaic -d openmaic' \
     --health-interval 5s --health-timeout 5s --health-retries 10 --health-start-period 5s \
-    postgres:16 >/dev/null
+    docker.io/library/postgres:16 >/dev/null
 }
 
 run_render() {
-  podman run --detach --pull=never --name sahaya-render --replace --restart=unless-stopped \
+  local key
+  local render_env=(--env PORT=9000)
+  for key in RENDER_RESOURCE_PROFILE RENDER_CHUNK_EXECUTION RENDER_CHUNK_COUNT \
+    RENDER_CHUNK_WORKERS RENDER_MAX_PARALLEL_CHUNKS RENDER_CHUNK_SIZE_FRAMES \
+    RENDER_TARGET_CHUNK_FRAMES RENDER_PREVIEW_TIMEOUT_MS RENDER_PREVIEW_MAX_IN_FLIGHT \
+    RENDER_PREVIEW_MAX_PER_USER; do
+    if env_present "$key"; then render_env+=(--env "$key=$(env_value "$key")"); fi
+  done
+  podman_with_runtime run --detach --pull=never --name sahaya-render --replace --restart=unless-stopped \
     --network "$RENDER_NETWORK" --network-alias render-service \
     --cap-add NET_ADMIN --memory "$(env_value RENDER_SERVICE_MEMORY_LIMIT 8g)" --shm-size 2g \
-    --env PORT=9000 --env "RENDER_RESOURCE_PROFILE=$(env_value RENDER_RESOURCE_PROFILE standard)" \
+    "${render_env[@]}" \
     --health-cmd "node -e \"fetch('http://127.0.0.1:9000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))\"" \
     --health-interval 15s --health-timeout 5s --health-retries 10 --health-start-period 30s \
     "$RENDER_IMAGE" >/dev/null
 }
 
 run_app() {
-  local bind port
+  local bind port endpoint
   bind=$(env_value SAHAYA_HTTP_BIND 127.0.0.1)
   port=$(env_value SAHAYA_HTTP_PORT 3000)
   local args=(
@@ -303,18 +301,19 @@ run_app() {
     --env OPENMAIC_AUTH_DATA_DIR=/app/data/auth
     --env VOICE_CLONING_STORAGE_DIR=/app/data/voice-cloning
     --env TEACHING_VOICE_JOB_ARTIFACT_DIR=/app/data/voice-cloning/teaching-voice-job-artifacts-v1
-    --env MING3_TTS_BASE_URL=http://ming3-tts:8773
-    --env QWEN3_TTS_BASE_URL=http://qwen3-tts:8771
-    --env RENDER_SERVICE_URL=http://render-service:9000
     --volume "$DATA_DIR/app:/app/data:U,z"
   )
   if with_video; then args+=(--network "$RENDER_NETWORK"); fi
-  podman "${args[@]}" "$APP_IMAGE" >/dev/null
+  while IFS= read -r endpoint; do
+    args+=(--env "$endpoint")
+  done < <(container_endpoint_defaults)
+  podman_with_runtime "${args[@]}" ${PODMAN_APP_LIMITS[@]+"${PODMAN_APP_LIMITS[@]}"} "$APP_IMAGE" >/dev/null
 }
 
 start_stack() {
   require_podman
-  "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE"
+  "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR"
+  load_podman_options
   # Podman's :U mount owns the app and database directories after the first run.
   (umask 077; mkdir -p "$DATA_DIR/app" "$DATA_DIR/cache/huggingface" "$DATA_DIR/postgres")
   chmod 700 "$DATA_DIR"
@@ -382,7 +381,7 @@ backup_data() {
 }
 
 case "$COMMAND" in
-  preflight) exec "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" ;;
+  preflight) exec "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR" ;;
   gpu-check) gpu_check ;;
   build) build_images ;;
   start) start_stack ;;

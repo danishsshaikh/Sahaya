@@ -6,6 +6,7 @@ RUNTIME=auto
 MODE=basic
 QUADLET=false
 ENV_FILE="$ROOT_DIR/.env"
+DATA_DIR=
 errors=0
 warnings=0
 
@@ -17,6 +18,7 @@ usage() {
     '  --mode basic|ming|gemma-ming|full' \
     '  --quadlet             Check rootless Quadlet requirements' \
     '  --env-file PATH' \
+    '  --data-dir PATH      Check an alternate Podman data root' \
     '' \
     'This command is read-only: it does not pull images, download models, change' \
     'GPU permissions, create containers, or print credential values.'
@@ -38,6 +40,10 @@ while (($#)); do
       ;;
     --env-file)
       ENV_FILE=${2:-}
+      shift 2
+      ;;
+    --data-dir)
+      DATA_DIR=${2:-}
       shift 2
       ;;
     -h | --help)
@@ -70,32 +76,7 @@ fail() {
   errors=$((errors + 1))
 }
 
-env_value() {
-  local key=$1 default_value=${2:-} line value
-  if [[ ! -f "$ENV_FILE" ]]; then
-    printf '%s' "$default_value"
-    return
-  fi
-  line=$(grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n 1 || true)
-  if [[ -z "$line" ]]; then
-    printf '%s' "$default_value"
-    return
-  fi
-  value=${line#*=}
-  value=${value%$'\r'}
-  if [[ ${#value} -ge 2 ]]; then
-    if [[ ${value:0:1} == '"' && ${value: -1} == '"' ]]; then
-      value=${value:1:${#value}-2}
-    elif [[ ${value:0:1} == "'" && ${value: -1} == "'" ]]; then
-      value=${value:1:${#value}-2}
-    fi
-  fi
-  printf '%s' "$value"
-}
-
-env_present() {
-  [[ -f "$ENV_FILE" ]] && grep -Eq "^[[:space:]]*$1=" "$ENV_FILE"
-}
+source "$ROOT_DIR/deploy/podman/options.sh"
 
 resolve_path() {
   if [[ "$1" == /* ]]; then printf '%s' "$1"; else printf '%s/%s' "$ROOT_DIR" "${1#./}"; fi
@@ -171,7 +152,32 @@ case "$RUNTIME" in
           ok "Podman found: $podman_version_text"
         fi
       fi
-      cgroups=$(podman info --format '{{.Host.CgroupsVersion}}' 2>/dev/null || true)
+      if ! load_podman_options; then exit 1; fi
+      if ! host_info=$(podman_with_runtime info --format '{{.Host.CgroupsVersion}}|{{.Host.Security.Rootless}}|{{.Host.OCIRuntime.Path}}|{{range .Host.CgroupControllers}}{{.}} {{end}}' 2>/dev/null); then
+        printf '%s\n' 'Podman info failed with the selected runtime. Check the rootless host configuration and SAHAYA_PODMAN_RUNTIME.' >&2
+        exit 1
+      fi
+      IFS='|' read -r cgroups rootless oci_runtime controllers <<<"$host_info"
+      ok "Podman reports OCI runtime $oci_runtime (rootless: $rootless)."
+      if [[ "$MODE" != basic && $(env_value PODMAN_KEEP_GROUPS) == true && "${oci_runtime##*/}" != crun ]]; then
+        fail 'PODMAN_KEEP_GROUPS=true requires crun. Confirm the configured runtime and host-approved device access.'
+      fi
+      if [[ "$QUADLET" == true ]]; then
+        [[ "$rootless" == true ]] || fail 'Quadlet requires rootless Podman.'
+        if [[ $(env_value SAHAYA_WITH_VIDEO) == true || $(env_value SAHAYA_WITH_POSTGRES) == true ]]; then
+          fail 'Quadlet does not manage the bundled renderer or PostgreSQL. Set SAHAYA_WITH_VIDEO and SAHAYA_WITH_POSTGRES to false and configure external endpoints, or use the native launcher.'
+        fi
+      elif [[ $(env_value SAHAYA_WITH_VIDEO) == true ]]; then
+        if ! valid_podman_memory "$(env_value RENDER_SERVICE_MEMORY_LIMIT 8g)" RENDER_SERVICE_MEMORY_LIMIT; then exit 1; fi
+        PODMAN_APP_CONTROLLERS+=(memory)
+      fi
+      for controller in ${PODMAN_APP_CONTROLLERS[@]+"${PODMAN_APP_CONTROLLERS[@]}"}; do
+        if [[ "$cgroups" != v2 || " $controllers " != *" $controller "* ]]; then
+          fail "A configured resource limit requires cgroup v2 and the '$controller' controller. Check controller delegation before starting."
+        else
+          ok "cgroup v2 reports the '$controller' controller."
+        fi
+      done
       if [[ "$cgroups" == v2 ]]; then
         ok 'Podman uses cgroup v2 (required for Quadlet).'
       elif [[ "$QUADLET" == true ]]; then
@@ -191,10 +197,22 @@ case "$RUNTIME" in
   docker)
     if command -v docker >/dev/null 2>&1; then
       ok "Docker found: $(docker --version 2>/dev/null || printf 'version unavailable')"
-      if docker compose version >/dev/null 2>&1; then
-        ok "Docker Compose found: $(docker compose version 2>/dev/null)"
+      compose_version_text=$(docker compose version --short 2>/dev/null || true)
+      compose_version=$(grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)?' <<<"$compose_version_text" | head -n 1 || true)
+      if [[ -z "$compose_version" ]]; then
+        fail 'Docker Compose 2.24+ is required for the Docker deployment.'
       else
-        fail 'Docker Compose v2 is required for the Docker deployment'
+        compose_major=${compose_version%%.*}
+        compose_minor=${compose_version#*.}
+        compose_minor=${compose_minor%%.*}
+        if ((compose_major < 2 || (compose_major == 2 && compose_minor < 24))); then
+          fail "Docker Compose $compose_version is too old; optional env files require 2.24+."
+        else
+          ok "Docker Compose found: $compose_version"
+        fi
+      fi
+      if ! docker buildx version >/dev/null 2>&1; then
+        warn 'Docker Buildx is unavailable. Building with Compose requires BuildKit and a working Buildx plugin.'
       fi
     else
       fail 'Docker was selected but is not installed'
@@ -205,7 +223,7 @@ case "$RUNTIME" in
     ;;
 esac
 
-data_dir=$(resolve_path "$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")")
+data_dir=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")}")
 if [[ -e "$data_dir" && ! -w "$data_dir" ]]; then
   fail "persistent data directory is not writable: $data_dir"
 else
@@ -213,7 +231,7 @@ else
 fi
 
 port=$(env_value SAHAYA_HTTP_PORT 3000)
-if ! [[ "$port" =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
+if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)); then
   fail "SAHAYA_HTTP_PORT must be a TCP port (received: $port)"
 elif command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)$port$"; then
   warn "TCP port $port is already listening; choose another SAHAYA_HTTP_PORT or verify it is Sahaya."
@@ -319,7 +337,7 @@ if [[ "$MODE" != basic ]]; then
           fail "$key must name one CDI device allocated to $label (for example nvidia.com/gpu=0)."
         elif [[ "$device" == *'=all' ]]; then
           fail "$key must select an explicit allocated device; '=all' is forbidden on shared servers."
-        elif [[ "$device" != nvidia.com/gpu=* ]]; then
+        elif [[ ! "$device" =~ ^nvidia[.]com/gpu=[A-Za-z0-9_.:/-]+$ ]]; then
           fail "$key is not an NVIDIA CDI device name: $device"
         elif [[ -n "${cdi_list:-}" ]] && ! grep -Fxq "$device" <<<"$cdi_list"; then
           fail "$key requests $device, which is absent from nvidia-ctk cdi list."

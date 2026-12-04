@@ -30,12 +30,12 @@ invariant(appNetworks.includes('inference'), 'openmaic is not attached to the in
 
 const appEnvironment = app.environment ?? {};
 invariant(
-  appEnvironment.MING3_TTS_BASE_URL === 'http://ming3-tts:8773',
-  'Ming app endpoint must use Compose DNS',
+  appEnvironment.MING3_TTS_BASE_URL === (process.env.MING3_TTS_BASE_URL || 'http://ming3-tts:8773'),
+  'Ming app endpoint must honor deployment configuration',
 );
 invariant(
-  appEnvironment.QWEN3_TTS_BASE_URL === 'http://qwen3-tts:8771',
-  'Qwen app endpoint must use Compose DNS',
+  appEnvironment.QWEN3_TTS_BASE_URL === (process.env.QWEN3_TTS_BASE_URL || 'http://qwen3-tts:8771'),
+  'Qwen app endpoint must honor deployment configuration',
 );
 invariant(
   appEnvironment.VOICE_CLONING_STORAGE_DIR === '/app/data/voice-cloning',
@@ -44,6 +44,12 @@ invariant(
 invariant(
   appEnvironment.OPENMAIC_AUTH_DATA_DIR === '/app/data/auth',
   'account storage must be in the durable app volume',
+);
+
+invariant(
+  appEnvironment.RENDER_SERVICE_URL ===
+    (process.env.RENDER_SERVICE_URL || 'http://render-service:9000'),
+  'render endpoint must honor deployment configuration',
 );
 
 const appMounts = app.volumes ?? [];
@@ -183,7 +189,13 @@ invariant(
     quadletInstaller.includes('--device=$device'),
   'Quadlet deployment must retain private networking and explicit CDI devices',
 );
+invariant(
+  dockerfile.split('\n').includes('ARG NEXT_PUBLIC_FEATURE_DETERMINISTIC_INTERACTIVES=true'),
+  'the container build must preserve the unset deterministic interactives default',
+);
+
 for (const document of [
+  'docs/DEPLOYMENT.md',
   'docs/GETTING_STARTED.md',
   'docs/DEPLOY_WITH_DOCKER.md',
   'docs/DEPLOY_WITH_PODMAN.md',
