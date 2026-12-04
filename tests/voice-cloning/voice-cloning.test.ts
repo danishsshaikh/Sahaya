@@ -800,6 +800,10 @@ describe('voice profile model preview API', () => {
       activeEngine: 'ming3-tts',
       preview: { format: 'wav', base64: 'bWluZw==', createdAt: '2026-11-17T00:00:00.000Z' },
     }));
+    vi.doMock('@/lib/server/teaching-voice-readiness', () => ({
+      isLocalVoiceServiceReady: async () => true,
+      isVoiceEnhancementWorkerConfigured: async () => true,
+    }));
     vi.doMock('@/lib/voice-cloning/config', () => ({
       getVoiceCloningDefaultLanguage: () => 'en',
       getChatterboxDefaultModelVariant: () => 'v3',
@@ -2422,6 +2426,7 @@ describe('voice profile model preview API', () => {
 describe('Chatterbox provider model routing', () => {
   beforeEach(() => {
     vi.resetModules();
+    vi.doUnmock('@/lib/server/teaching-voice-readiness');
     vi.doUnmock('@/lib/voice-cloning/config');
     vi.stubEnv('VOICE_CLONING_BASE_URL', 'http://voice.local');
     vi.stubEnv('VOICE_CLONING_TIMEOUT_MS', '1000');

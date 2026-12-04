@@ -222,3 +222,66 @@ renderer_run=$(grep '^run .*--name sahaya-render ' "$SAHAYA_TEST_TRACE")
 [[ "$renderer_run" == *'--env RENDER_CHUNK_EXECUTION=true --env RENDER_CHUNK_WORKERS=2 '* ]]
 [[ "$renderer_run" != *'--env-file '* ]]
 printf '%s\n' 'Native renderer receives its supported configuration without app credentials.'
+
+cat >"$TEST_DIR/profile-site.env" <<ENV
+SAHAYA_DATA_DIR=$TEST_DIR/data
+SAHAYA_HTTP_PORT=3099
+SAHAYA_WITH_POSTGRES=false
+SAHAYA_WITH_VIDEO=false
+SAHAYA_MEMORY_LIMIT=2g
+RENDER_CHUNK_EXECUTION=true
+MING3_TTS_BASE_URL=https://ming.example.test
+LLM_ROUTER_PRIMARY_MODEL=openai:primary
+LLM_ROUTER_PRIMARY_BASE_URL=https://primary.example.test/v1
+LLM_ROUTER_PRIMARY_API_KEY=test-only
+LLM_ROUTER_FALLBACK_MODEL=openai:fallback
+LLM_ROUTER_FALLBACK_BASE_URL=http://fallback.example.test/v1
+LLM_ROUTER_FALLBACK_LOCAL=true
+NEXT_PUBLIC_FEATURE_VOICE_CLONING=false
+NEXT_PUBLIC_PRO_WORKBENCH_ENABLED=true
+TTS_OPENAI_ENABLED=false
+ENV
+profile_config="$TEST_DIR/profile.env"
+prepare_profile() {
+  node "$ROOT_DIR/scripts/prepare-deployment-env.mjs" "$TEST_DIR/profile-site.env" "$1"
+}
+if prepare_profile "$TEST_DIR/profile-site.env" >/dev/null 2>&1; then exit 1; fi
+cp "$TEST_DIR/profile-site.env" "$TEST_DIR/hand-maintained.env"
+if prepare_profile "$TEST_DIR/hand-maintained.env" >/dev/null 2>&1; then exit 1; fi
+cmp "$TEST_DIR/hand-maintained.env" "$TEST_DIR/profile-site.env"
+prepare_profile "$profile_config" >/dev/null
+prepare_profile "$profile_config" >/dev/null
+
+node --env-file="$profile_config" --input-type=module - "$profile_config" <<'JS'
+import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
+assert.equal(statSync(process.argv[2]).mode & 0o777, 0o600);
+assert.equal(process.env.NEXT_PUBLIC_FEATURE_VOICE_CLONING, 'true');
+assert.equal(process.env.NEXT_PUBLIC_FEATURE_CLASSROOM_CHAT, 'false');
+assert.equal(process.env.OPENMAIC_ENABLE_COURSE_NARRATION_SWITCHING, 'true');
+assert.equal(process.env.LLM_ROUTER_ENABLED, 'true');
+assert.equal(process.env.NEXT_PUBLIC_PRO_WORKBENCH_ENABLED, undefined);
+assert.equal(process.env.TTS_OPENAI_ENABLED, undefined);
+assert.equal(process.env.ASSET_COLLECTION_ENABLED, undefined);
+assert.equal(process.env.SAHAYA_WITH_VIDEO, 'false');
+assert.equal(process.env.RENDER_CHUNK_EXECUTION, 'true');
+assert.equal(process.env.MING3_TTS_BASE_URL, 'https://ming.example.test');
+assert.equal(process.env.LLM_ROUTER_PRIMARY_API_KEY, 'test-only');
+JS
+native_flags=$(node "$ROOT_DIR/scripts/export-deployment-features.mjs" build "$profile_config")
+grep -Fxq 'NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=true' <<<"$native_flags"
+grep -Fxq '# NEXT_PUBLIC_PRO_WORKBENCH_ENABLED= (unset)' <<<"$native_flags"
+[[ "$native_flags" != *test-only* && "$native_flags" != *MING3_TTS_BASE_URL* ]]
+
+: >"$SAHAYA_TEST_TRACE"
+launcher basic profile build
+launcher basic profile start >/dev/null
+grep -E '^build ' "$SAHAYA_TEST_TRACE" | grep -Fq -- '--build-arg NEXT_PUBLIC_FEATURE_VOICE_CLONING=true'
+if grep -Eq '^build .*NEXT_PUBLIC_PRO_WORKBENCH_ENABLED=' "$SAHAYA_TEST_TRACE"; then exit 1; fi
+grep -Eq "^run .*--env-file $profile_config .*--memory=2g " "$SAHAYA_TEST_TRACE"
+XDG_CONFIG_HOME="$TEST_DIR/config" launcher basic profile quadlet-install >/dev/null
+quadlet_env="$(cd "$(dirname "$profile_config")" && pwd)/$(basename "$profile_config")"
+grep -Fxq "EnvironmentFile=\"$quadlet_env\"" "$unit"
+if grep -q 'test-only' "$unit"; then exit 1; fi
+
+printf '%s\n' 'The reconciled environment reaches native, Podman build and runtime, and Quadlet paths.'

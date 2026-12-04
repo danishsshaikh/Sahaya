@@ -25,11 +25,11 @@ git clone --branch fix/container-deployment https://github.com/danishsshaikh/Sah
 cd Sahaya
 git checkout --detach APPROVED_COMMIT  # replace with the reviewed commit hash
 umask 077
-cp .env.example .env
-chmod 600 .env
+cp .env.example .env.site
+chmod 600 .env.site
 ```
 
-An authorized operator must supply the email domain, a strong `OPENMAIC_SESSION_SIGNING_SECRET` (for example from `openssl rand -hex 32`), the externally managed HTTPS origin, at least one approved LLM connection and `DEFAULT_MODEL`, and the endpoints, credentials and data paths for any enabled dependencies. Check `OPENMAIC_BOOTSTRAP_ADMIN_EMAIL` before first signup. Use empty data volumes for an independent installation. The sanitized [environment template](../.env.example) is the configuration reference for provider prefixes, allowed values and defaults.
+An authorized operator must supply the email domain, a strong `OPENMAIC_SESSION_SIGNING_SECRET` (for example from `openssl rand -hex 32`), the externally managed HTTPS origin, at least one approved LLM connection and `DEFAULT_MODEL`, and the endpoints, credentials and data paths for any enabled dependencies. Edit `.env.site` and check `OPENMAIC_BOOTSTRAP_ADMIN_EMAIL` before first signup. Use empty data volumes for an independent installation. The sanitized [environment template](../.env.example) is the configuration reference for provider prefixes, allowed values and defaults.
 
 | Configuration scope | Source and deployment notes |
 | --- | --- |
@@ -39,11 +39,19 @@ An authorized operator must supply the email domain, a strong `OPENMAIC_SESSION_
 | Compute service process | Container definitions set internal ports and model paths. A separately hosted service reads its own environment and requires its own model files, runtime, cache and health verification. |
 | Provider file | Native Node reads `server-providers.yml` from the app working directory. Compose can mount a private file read-only at `/app/server-providers.yml` using an override. Native Podman and Quadlet use the environment in this guide. Use a reviewed custom mount if a deployment requires YAML-only provider settings. |
 
-Use one private `.env` with plain `KEY=value` assignments and whole-line comments across deployment paths. Avoid shell expansion, duplicate keys and multiline values. Store provider secrets securely and use the engine's supported escaping if a value requires it. Remove legacy `.env.local` and conflicting exported flags from the production checkout, or audit them before building. Next.js and Compose have separate loading rules. Compose's shell environment can override interpolation and `.env.local` can override runtime values passed from `.env`. To use a different file for Compose, set `SAHAYA_ENV_FILE` and pass the same file with `docker compose --env-file "$SAHAYA_ENV_FILE"`. Native Podman supports `--env-file`; Quadlet records the absolute filename. Use `docker compose config --quiet` with real configuration to avoid printing secrets.
-
 ### Production feature profile and parity gate
 
-[The versioned feature profile](../deploy/production.features.env) records repository defaults pending verification against the live deployment. Review each assignment against `.env`. Apply the approved assignments once to the private file and use that file for both build and runtime. Code defaults leave most optional features off. Deterministic interactive selection defaults on, while interactive scenes have a separate gate. The Pro workbench implies the editor and requires the server agent runtime and database to operate. Course narration switching has both a public and a server flag. Voice previews/classroom availability also depend on provider gates, credentials and service health.
+[The versioned feature profile](../deploy/production.features.env) is reconciled against the supplied HPC `.env.local`. The live build inputs, service readiness and effective behavior still need verification. Generate the single private environment used by the native build and runtime, Docker Compose, the native Podman launcher and Quadlet. The generator runs on Node.js 22.19+ and can also be run on a trusted provisioning workstation.
+
+```bash
+node scripts/prepare-deployment-env.mjs
+```
+
+The command reads `.env.site` and writes a mode-0600 `.env`. It applies the 24 recorded switches and leaves the other managed switches absent. Site-owned values include credentials, endpoint URLs, models, GPU assignments, storage, limits, optional container services and renderer chunk execution. Regenerate after a site or profile change. Rebuild for changes to public flags, then recreate the application. The generator replaces its previous output and leaves existing hand-managed files alone. To use custom paths, pass the site file and output file in that order.
+
+Use plain `KEY=value` assignments and whole-line comments. Keep `.env.local`, other Next.js environment overrides and exported feature flags out of the production build and runtime environment so they cannot override the generated values. For Compose with a custom file, set `SAHAYA_ENV_FILE` and pass the same path to `docker compose --env-file`. For Podman and the Quadlet installer, pass `--env-file`. Use `docker compose config --quiet` with real configuration to avoid printing secrets.
+
+Unset feature gates retain the application defaults. Most optional browser features are off unless enabled. Deterministic interactives default on and can run while general interactive scenes are disabled. Provider `*_ENABLED` switches retain normal credential, endpoint and YAML selection rules when unset. Asset collection is enabled by default when the database is configured. Enhancement previews default on under the separate enhancement master gate. The Pro workbench requires its own flag, agent runtime and database. Course narration switching uses both the public and server switches.
 
 A production operator must obtain both the **original build inputs** for the running image or native build and the **effective runtime switches**. Record the commit, image digest or artifact ID, build date, deployment mechanism and verified feature states in the handover. Record provider/model roles and whether each endpoint is hosted or private, the storage backend, and the scope of enabled services. Use aliases for private endpoint names. Collect neither environment dumps nor account, session, signup, course or voice data.
 
@@ -57,7 +65,7 @@ node scripts/export-deployment-features.mjs runtime /path/to/effective-server.en
 node scripts/export-deployment-features.mjs runtime --pid "$SAHAYA_PID" > process-features.txt
 ```
 
-Reconcile the sanitized reports with production behavior before branding the profile as matching production. Use the receiving organization's credentials and endpoints independently of feature parity.
+Compare the reports with the reconciled file and complete the acceptance checks before signing off on production behavior.
 
 ## Model and service configuration
 
@@ -85,6 +93,13 @@ For managed providers use the `<PREFIX>_API_KEY`, optional `_BASE_URL` and comma
 | Cloud voice | Browser-native availability depends on the client. Managed TTS includes OpenAI, Azure, GLM, Qwen, VoxCPM, Doubao, ElevenLabs, MiniMax and Lemonade. Teaching Voice also includes separately gated Sarvam cloning and Bodhan providers. Supply the corresponding provider credentials and supported model and voice IDs. Check consent, processing location and an authorized preview before sending any voice data. [Built-in TTS and ASR models](../lib/audio/constants.ts), [voice comparison](voice-comparison-providers.md). |
 | Other capabilities | ASR supports browser-native, OpenAI Whisper, Qwen, Azure, FunASR and Lemonade. PDF extraction includes unpdf, MinerU and AliDocMind. Image generation supports OpenAI, Seedream, Qwen Image, Nano Banana, MiniMax, Grok, Lemonade and ComfyUI. Video generation supports Seedance, Kling, Veo, MiniMax, Grok and HappyHorse. Search supports Tavily, Exa, Bocha, Brave, Baidu, SearXNG, Claude, MiniMax and Doubao. Credential families and overrides are in the environment template. Capability provider prefixes accept `_ENABLED=false` to force providers off. A true value overrides a YAML disable without creating a provider entry. If production uses YAML, collect its enabled/disabled provider IDs separately without collecting connection details. [Image model catalog](../lib/media/image-providers.ts), [video model catalog](../lib/media/video-providers.ts). Where a provider is self-hosted, deploy its runtime separately and verify the selected model and private endpoint. The app health capability flags indicate configuration, not provider readiness. |
 | MP4 renderer | Optional private service on port 9000 (`PORT` on independent deployments). The app reads `RENDER_SERVICE_URL`. `GET /health` reports readiness and acceptance, and `POST /render` accepts the project. Docker uses `video-export`; native Podman uses `SAHAYA_WITH_VIDEO=true`. Keep its existing Chromium egress restrictions and isolated network. If disabled or unreachable, the enabled Export Video UI can fall back to a project ZIP. [Renderer setup](../render-service/README.md). |
+
+Before acceptance, verify the dependencies of the enabled features.
+
+- **Video export** requires a healthy renderer for MP4. Enable the Docker `video-export` profile, set the native Podman site's `SAHAYA_WITH_VIDEO=true`, or supply a reachable private `RENDER_SERVICE_URL`. Native Node and Quadlet use an independently deployed renderer. The UI can offer project ZIP export while MP4 is unavailable. Burned-in captions are disabled by the profile.
+- **Teaching Voice and course narration** require the intended model workers and storage. Configure the Chatterbox enrollment URL with `VOICE_CLONING_BASE_URL` where used, and bring up Ming and Qwen locally or set their private URLs. Confirm service model health and access to the enrolled reference audio and transcript. Sarvam and Bodhan require their individual API keys. Sarvam also needs user consent and a usable saved clone or eligible original recording. An enabled switch does not establish provider readiness.
+- **Voice enhancement** requires Resemble Enhance under the app process, including a compatible Python environment, its dependencies and weights, access to the worker script, and the selected device. Supply `RESEMBLE_ENHANCE_PYTHON`, `RESEMBLE_ENHANCE_WORKER_PATH` and `RESEMBLE_ENHANCE_DEVICE` as appropriate. The stock app container lacks this runtime. Use a compatible app image with those dependencies installed, or use the native app deployment. Run the documented worker `--health` with the same user and runtime before accepting enhanced synthesis. [Worker health command](../services/resemble-enhance/README.md#readiness-check).
+- **LLM failover** requires the ordinary managed LLM configuration plus primary and fallback router model IDs and URLs. Supply the necessary credentials on each role and verify generation with each intended transport. [Router configuration](../configs/llm-routing.md#configuration).
 
 The Ming and Qwen images require the supplied upstream checkouts and local model snapshots. See the [model preparation commands](DEPLOY_WITH_PODMAN.md#model-preparation) for staging authorized upstream sources and weights. Review and pin source commits, model versions and image digests before staging files under `.models` or an authorized model directory. Model folders are mounted read-only. A container with one allocated GPU can use `cuda:0` inside its own device namespace. This internal ordinal does not designate host GPU 0. For Docker set the correct explicit `*_GPU_DEVICE` for each enabled service. For Podman set each required `PODMAN_*_GPU_DEVICE` from `nvidia-ctk cdi list`. Run `gpu-check` only with authorization and a previously approved probe image. The optional `PODMAN_KEEP_GROUPS=true` requires a compatible crun runtime.
 

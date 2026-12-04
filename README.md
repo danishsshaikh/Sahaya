@@ -132,9 +132,9 @@ feature parity, private model services, Quadlet, backups and acceptance checks.
 
 ```bash
 umask 077
-cp .env.example .env
-# Set your allowed email domain, session-signing secret and managed model.
-# Review deploy/production.features.env before building.
+cp .env.example .env.site
+# Set the site domain, session secret, and managed LLM and router configuration.
+node scripts/prepare-deployment-env.mjs
 ```
 
 **Rootless Podman**

@@ -62,6 +62,10 @@ import {
   generateQwen3TtsModelPreview,
 } from '@/lib/server/qwen3-tts-preview';
 import { activateMing3TeachingVoice } from '@/lib/server/ming3-tts';
+import {
+  isLocalVoiceServiceReady,
+  isVoiceEnhancementWorkerConfigured,
+} from '@/lib/server/teaching-voice-readiness';
 
 const log = createLogger('VoiceCloningProfileAPI');
 
@@ -71,19 +75,31 @@ function disabled() {
   return apiError('PROVIDER_DISABLED', 404, 'Voice cloning is disabled');
 }
 
-function availablePreviewModels(): VoicePreviewModel[] {
-  return [
-    'chatterbox-v3',
-    ...(isQwen3TtsPreviewEnabled() ? (['qwen3-tts-1.7b-base'] as const) : []),
-  ];
+async function teachingVoiceCapabilities(languageId = 'en') {
+  const qwenPreview = isQwen3TtsPreviewEnabled();
+  const qwenClassroom = isQwen3TtsClassroomEnabled();
+  const [chatterboxReady, qwenReady, enhancementConfigured] = await Promise.all([
+    isLocalVoiceServiceReady('chatterbox'),
+    (qwenPreview || qwenClassroom) && isLocalVoiceServiceReady('qwen3-tts'),
+    isVoiceEnhancementWorkerConfigured(),
+  ]);
+  const previewModels: VoicePreviewModel[] = [];
+  if (chatterboxReady) previewModels.push('chatterbox-v3');
+  if (qwenPreview && qwenReady) previewModels.push('qwen3-tts-1.7b-base');
+  return {
+    previewModels,
+    qwenClassroomEnabled: qwenClassroom && qwenReady,
+    qwenClassroomEnhancementAvailable:
+      qwenClassroom && qwenReady && enhancementConfigured && qwenClassroomEnhancementAllowed(),
+    chatterboxClassroomEnhancementAvailable:
+      chatterboxReady &&
+      enhancementConfigured &&
+      isVoiceEnhancementAllowed('chatterbox', languageId, 'classroom'),
+  };
 }
 
-function qwenClassroomEnhancementAvailable(): boolean {
+function qwenClassroomEnhancementAllowed(): boolean {
   return isVoiceEnhancementAllowed('qwen3-tts', 'en', 'classroom');
-}
-
-function chatterboxClassroomEnhancementAvailable(languageId = 'en'): boolean {
-  return isVoiceEnhancementAllowed('chatterbox', languageId, 'classroom');
 }
 
 function publicVoiceProfile(profile: VoiceProfile | null) {
@@ -248,12 +264,7 @@ export async function GET(req: NextRequest) {
     return apiSuccess({
       profile: publicVoiceProfile(profile),
       ...(profiles ? { profiles: profiles.map(publicVoiceProfile).filter(Boolean) } : {}),
-      previewModels: availablePreviewModels(),
-      qwenClassroomEnabled: isQwen3TtsClassroomEnabled(),
-      qwenClassroomEnhancementAvailable: qwenClassroomEnhancementAvailable(),
-      chatterboxClassroomEnhancementAvailable: chatterboxClassroomEnhancementAvailable(
-        profile ? resolveVoiceProfileLanguageId(profile) : 'en',
-      ),
+      ...(await teachingVoiceCapabilities(profile ? resolveVoiceProfileLanguageId(profile) : 'en')),
     });
   } catch (error) {
     return apiError(
@@ -323,9 +334,7 @@ export async function PATCH(req: NextRequest) {
       const next = await activateEnhancedQwenTeachingVoice(profile, user.id);
       return apiSuccess({
         profile: publicVoiceProfile(next),
-        previewModels: availablePreviewModels(),
-        qwenClassroomEnabled: isQwen3TtsClassroomEnabled(),
-        qwenClassroomEnhancementAvailable: qwenClassroomEnhancementAvailable(),
+        ...(await teachingVoiceCapabilities()),
       });
     } catch (error) {
       return apiError(
@@ -353,9 +362,7 @@ export async function PATCH(req: NextRequest) {
       });
       return apiSuccess({
         profile: publicVoiceProfile(next),
-        previewModels: availablePreviewModels(),
-        qwenClassroomEnabled: isQwen3TtsClassroomEnabled(),
-        qwenClassroomEnhancementAvailable: qwenClassroomEnhancementAvailable(),
+        ...(await teachingVoiceCapabilities()),
       });
     } catch (error) {
       return apiError(
@@ -403,7 +410,7 @@ export async function PATCH(req: NextRequest) {
         return apiError('INVALID_REQUEST', 400, 'Unsupported voice enhancement mode');
       }
       qwenEnhancementMode = requestedEnhancementMode;
-      if (qwenEnhancementMode === 'resemble-enhance' && !qwenClassroomEnhancementAvailable()) {
+      if (qwenEnhancementMode === 'resemble-enhance' && !qwenClassroomEnhancementAllowed()) {
         return apiError(
           'PROVIDER_DISABLED',
           400,
@@ -427,12 +434,7 @@ export async function PATCH(req: NextRequest) {
     await writeVoiceProfile(next);
     return apiSuccess({
       profile: publicVoiceProfile(next),
-      previewModels: availablePreviewModels(),
-      qwenClassroomEnabled: isQwen3TtsClassroomEnabled(),
-      qwenClassroomEnhancementAvailable: qwenClassroomEnhancementAvailable(),
-      chatterboxClassroomEnhancementAvailable: chatterboxClassroomEnhancementAvailable(
-        resolveVoiceProfileLanguageId(next),
-      ),
+      ...(await teachingVoiceCapabilities(resolveVoiceProfileLanguageId(next))),
     });
   }
   if (previewModel === 'qwen3-tts-1.7b-base') {
@@ -486,12 +488,7 @@ export async function PATCH(req: NextRequest) {
       return apiSuccess({
         profile: publicVoiceProfile(next),
         modelPreview,
-        previewModels: availablePreviewModels(),
-        qwenClassroomEnabled: isQwen3TtsClassroomEnabled(),
-        qwenClassroomEnhancementAvailable: qwenClassroomEnhancementAvailable(),
-        chatterboxClassroomEnhancementAvailable: chatterboxClassroomEnhancementAvailable(
-          resolveVoiceProfileLanguageId(next),
-        ),
+        ...(await teachingVoiceCapabilities(resolveVoiceProfileLanguageId(next))),
       });
     } catch (error) {
       return apiError(
@@ -568,9 +565,9 @@ export async function PATCH(req: NextRequest) {
     await writeVoiceProfile(next);
     return apiSuccess({
       profile: publicVoiceProfile(next),
-      chatterboxClassroomEnhancementAvailable: chatterboxClassroomEnhancementAvailable(
-        config.languageId,
-      ),
+      chatterboxClassroomEnhancementAvailable:
+        isVoiceEnhancementAllowed('chatterbox', config.languageId, 'classroom') &&
+        (await isVoiceEnhancementWorkerConfigured()),
     });
   }
 
@@ -621,9 +618,9 @@ export async function PATCH(req: NextRequest) {
   const next = await acceptVoiceProfilePreview(profileForAcceptance, config, user.id);
   return apiSuccess({
     profile: publicVoiceProfile(next),
-    chatterboxClassroomEnhancementAvailable: chatterboxClassroomEnhancementAvailable(
-      resolveVoiceProfileLanguageId(next),
-    ),
+    chatterboxClassroomEnhancementAvailable:
+      isVoiceEnhancementAllowed('chatterbox', resolveVoiceProfileLanguageId(next), 'classroom') &&
+      (await isVoiceEnhancementWorkerConfigured()),
   });
 }
 

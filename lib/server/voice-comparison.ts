@@ -46,6 +46,7 @@ import {
 import { runControlledVoicePreview } from '@/lib/server/voice-comparison-control';
 import {
   getMing3TtsPreviewServiceConfig,
+  getVoiceCloningBaseUrl,
   isMing3TtsPreviewEnabled,
   isQwen3TtsPreviewEnabled,
 } from '@/lib/voice-cloning/config';
@@ -71,6 +72,7 @@ import { createLogger } from '@/lib/logger';
 import { isExperimentalCourseNarrationEnabled } from '@/lib/config/feature-flags';
 import { validateVoiceClipDecodability } from '@/lib/voice-cloning/audio-validation';
 import { synthesizeMing3TeachingVoice } from '@/lib/server/ming3-tts';
+import { isLocalVoiceServiceReady } from '@/lib/server/teaching-voice-readiness';
 
 const SARVAM_CONSENT_VERSION = 'sarvam-external-voice-raw-v2';
 const SARVAM_RAW_PROCESSING_MODE = 'raw-provider-output-v1';
@@ -280,7 +282,26 @@ export async function getVoiceComparisonBootstrap(
     });
   }
   return {
-    providers: VOICE_COMPARISON_PROVIDERS.map(({ id }) => voiceProviderAvailability(profile, id)),
+    providers: await Promise.all(
+      VOICE_COMPARISON_PROVIDERS.map(async ({ id }) => {
+        const provider = voiceProviderAvailability(profile, id);
+        if (id === 'bodhan' || id === 'sarvam') return provider;
+        if (id === 'chatterbox' && !getVoiceCloningBaseUrl()) {
+          return {
+            ...provider,
+            configured: false,
+            available: false,
+            unavailableReason: 'Chatterbox service endpoint is not configured.',
+          };
+        }
+        if (!provider.available || (await isLocalVoiceServiceReady(id))) return provider;
+        return {
+          ...provider,
+          available: false,
+          unavailableReason: 'Teaching Voice service is not ready.',
+        };
+      }),
+    ),
     languages: VOICE_COMPARISON_LANGUAGES,
     bodhanVoices: BODHAN_VOICES,
     bodhanStyles: [...BODHAN_STYLES],

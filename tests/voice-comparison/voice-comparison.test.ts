@@ -900,6 +900,11 @@ describe('voice comparison coordinator', () => {
   });
 
   it('reports disabled metered providers without affecting local capabilities', async () => {
+    vi.stubEnv('VOICE_CLONING_BASE_URL', 'http://chatterbox.test');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ provider: 'chatterbox', ok: true, modelLoaded: true })),
+    );
     vi.stubEnv('SARVAM_VOICE_CLONING_ENABLED', 'false');
     const { getVoiceComparisonBootstrap } = await import('@/lib/server/voice-comparison');
     const bootstrap = await getVoiceComparisonBootstrap('usr_owner', {
@@ -919,6 +924,11 @@ describe('voice comparison coordinator', () => {
   });
 
   it('keeps Chatterbox selectable for a Qwen-first profile before lazy registration', async () => {
+    vi.stubEnv('VOICE_CLONING_BASE_URL', 'http://chatterbox.test');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ provider: 'chatterbox', ok: true, modelLoaded: true })),
+    );
     const { getVoiceComparisonBootstrap } = await import('@/lib/server/voice-comparison');
     const bootstrap = await getVoiceComparisonBootstrap('usr_owner', {
       ...profile(),
@@ -933,6 +943,67 @@ describe('voice comparison coordinator', () => {
       available: true,
       supportsClassroom: true,
     });
+  });
+
+  it('keeps enabled but unconfigured or unready voice services unavailable', async () => {
+    vi.stubEnv('VOICE_CLONING_BASE_URL', '');
+    vi.stubEnv('MING3_TTS_PREVIEW_ENABLED', 'true');
+    vi.stubEnv('QWEN3_TTS_PREVIEW_ENABLED', 'true');
+    vi.stubEnv('SARVAM_API_KEY', '');
+    vi.stubEnv('BODHAN_TTS_ENABLED', 'true');
+    vi.stubEnv('BODHAN_API_KEY', '');
+    vi.stubEnv('MING3_TTS_BASE_URL', 'http://ming.test');
+    vi.stubEnv('QWEN3_TTS_BASE_URL', 'http://qwen.test');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === 'http://ming.test/health') throw new Error('Connection refused');
+        return Response.json({ provider: 'qwen3-tts', ok: false, modelLoaded: false });
+      }),
+    );
+    const { getVoiceComparisonBootstrap } = await import('@/lib/server/voice-comparison');
+    const result = await getVoiceComparisonBootstrap('usr_owner', {
+      ...profile(),
+      referenceAudioKey: '/private/reference.wav',
+    });
+
+    for (const id of ['chatterbox', 'ming3-tts', 'qwen3-tts', 'sarvam', 'bodhan']) {
+      expect(result.providers.find((provider) => provider.id === id)).toMatchObject({
+        available: false,
+        unavailableReason: expect.any(String),
+      });
+    }
+  });
+
+  it('keeps a reachable lazy IndicF5 service selectable after a restart', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({ provider: 'indicf5', ok: false, modelLoaded: false, error: null }),
+      ),
+    );
+    const { getVoiceComparisonBootstrap } = await import('@/lib/server/voice-comparison');
+    const result = await getVoiceComparisonBootstrap('usr_owner', {
+      ...profile(),
+      provider: 'indicf5',
+      language: 'hi',
+      referenceAudioKey: '/private/reference.wav',
+    });
+    expect(result.providers.find(({ id }) => id === 'indicf5')?.available).toBe(true);
+  });
+
+  it('requires installed enhancement paths as well as the master flag', async () => {
+    vi.stubEnv('VOICE_ENHANCEMENT_ENABLED', 'true');
+    vi.stubEnv('RESEMBLE_ENHANCE_PYTHON', process.execPath);
+    vi.stubEnv('RESEMBLE_ENHANCE_WORKER_PATH', join(storageDir, 'missing.py'));
+    const { isVoiceEnhancementWorkerConfigured } =
+      await import('@/lib/server/teaching-voice-readiness');
+    await expect(isVoiceEnhancementWorkerConfigured()).resolves.toBe(false);
+    vi.stubEnv(
+      'RESEMBLE_ENHANCE_WORKER_PATH',
+      join(process.cwd(), 'services/resemble-enhance/worker.py'),
+    );
+    await expect(isVoiceEnhancementWorkerConfigured()).resolves.toBe(true);
   });
 
   it('registers Chatterbox only when explicitly requested for a Qwen-first profile', async () => {
