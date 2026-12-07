@@ -38,3 +38,8 @@ docs
 # isolated MP4 render service — built as its own image (render-service/Dockerfile),
 # never part of the main app image.
 render-service
+
+# Site-local inference configuration and credentials
+deploy/llm/replicas.json
+deploy/llm/gateway-token
+deploy/llm/*.haproxy.cfg

@@ -153,7 +153,7 @@ services:
       context: .
       dockerfile: services/ming3-tts/Dockerfile
       args:
-        TTS_CUDA_BASE_IMAGE: ${TTS_CUDA_BASE_IMAGE:-pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime}
+        TTS_CUDA_BASE_IMAGE: ${TTS_CUDA_BASE_IMAGE:-docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:77f17f843507062875ce8be2a6f76aa6aa3df7f9ef1e31d9d7432f4b0f563dee}
       additional_contexts:
         ming-source: ${MING3_TTS_SOURCE_DIR:-./.models/sources/ming3-tts}
     profiles:
@@ -207,7 +207,7 @@ services:
       context: .
       dockerfile: services/qwen3-tts/Dockerfile
       args:
-        TTS_CUDA_BASE_IMAGE: ${TTS_CUDA_BASE_IMAGE:-pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime}
+        TTS_CUDA_BASE_IMAGE: ${TTS_CUDA_BASE_IMAGE:-docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:77f17f843507062875ce8be2a6f76aa6aa3df7f9ef1e31d9d7432f4b0f563dee}
       additional_contexts:
         qwen-source: ${QWEN3_TTS_SOURCE_DIR:-./.models/sources/qwen3-tts}
     profiles:

@@ -18,14 +18,16 @@ usage() {
 Usage: deploy/podman/sahaya-podman [global options] COMMAND [argument]
 
 Global options:
-  --mode basic|ming|gemma-ming|full
+  --mode basic|ming|tts|gemma-ming|full
   --env-file PATH
   --data-dir PATH
 
 Commands:
   preflight          Read-only host, environment, model, port and CDI checks
   gpu-check          Run nvidia-smi with each selected CDI device (image must exist)
-  build              Build only the images needed by the selected mode
+  build              Build app and selected service images
+  models-build       Build selected TTS and renderer images without the app
+  models-start       Start selected TTS and renderer services without the app
   start              Create networks/directories and start the selected mode
   stop               Stop Sahaya containers without deleting persistent data
   restart            Restart existing containers selected by the current mode and switches
@@ -72,11 +74,11 @@ source "$ROOT_DIR/deploy/podman/options.sh"
 
 DATA_DIR=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")}")
 MODE=${MODE:-$(env_value SAHAYA_MODE basic)}
-case "$MODE" in basic | ming | gemma-ming | full) ;; *) printf 'Unsupported mode: %s\n' "$MODE" >&2; exit 2 ;; esac
+case "$MODE" in basic | ming | tts | gemma-ming | full) ;; *) printf 'Unsupported mode: %s\n' "$MODE" >&2; exit 2 ;; esac
 
-needs_ming() { [[ "$MODE" == ming || "$MODE" == gemma-ming || "$MODE" == full ]]; }
+needs_ming() { [[ "$MODE" == ming || "$MODE" == tts || "$MODE" == gemma-ming || "$MODE" == full ]]; }
 needs_gemma() { [[ "$MODE" == gemma-ming || "$MODE" == full ]]; }
-needs_qwen() { [[ "$MODE" == full ]]; }
+needs_qwen() { [[ "$MODE" == tts || "$MODE" == full ]]; }
 with_postgres() { [[ $(env_value SAHAYA_WITH_POSTGRES false) == true ]]; }
 with_video() { [[ $(env_value SAHAYA_WITH_VIDEO false) == true ]]; }
 
@@ -146,13 +148,18 @@ build_images() {
   require_podman
   [[ -f "$ENV_FILE" ]] || { printf 'Missing %s\n' "$ENV_FILE" >&2; exit 1; }
   load_podman_options
-  public_build_args
-  podman_with_runtime build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --tag "$APP_IMAGE" --file "$ROOT_DIR/Dockerfile" "$ROOT_DIR"
+  if [[ "$COMMAND" == build ]]; then
+    public_build_args
+    if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true ]]; then
+      BUILD_ARGS+=(--target runner-enhance --build-arg APP_BASE_IMAGE=node:22.22.3-bookworm-slim)
+    fi
+    podman_with_runtime build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --tag "$APP_IMAGE" --file "$ROOT_DIR/Dockerfile" "$ROOT_DIR"
+  fi
 
   if needs_ming; then
     local source base
     source=$(resolve_path "$(env_value MING3_TTS_SOURCE_DIR "$ROOT_DIR/.models/sources/ming3-tts")")
-    base=$(env_value TTS_CUDA_BASE_IMAGE pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime)
+    base=$(env_value TTS_CUDA_BASE_IMAGE docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:77f17f843507062875ce8be2a6f76aa6aa3df7f9ef1e31d9d7432f4b0f563dee)
     podman_with_runtime build --tag "$MING_IMAGE" \
       --build-arg "TTS_CUDA_BASE_IMAGE=$base" \
       --build-context "ming-source=$source" \
@@ -162,7 +169,7 @@ build_images() {
   if needs_qwen; then
     local source base
     source=$(resolve_path "$(env_value QWEN3_TTS_SOURCE_DIR "$ROOT_DIR/.models/sources/qwen3-tts")")
-    base=$(env_value TTS_CUDA_BASE_IMAGE pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime)
+    base=$(env_value TTS_CUDA_BASE_IMAGE docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:77f17f843507062875ce8be2a6f76aa6aa3df7f9ef1e31d9d7432f4b0f563dee)
     podman_with_runtime build --tag "$QWEN_IMAGE" \
       --build-arg "TTS_CUDA_BASE_IMAGE=$base" \
       --build-context "qwen-source=$source" \
@@ -303,7 +310,18 @@ run_app() {
     --env TEACHING_VOICE_JOB_ARTIFACT_DIR=/app/data/voice-cloning/teaching-voice-job-artifacts-v1
     --volume "$DATA_DIR/app:/app/data:U,z"
   )
-  if with_video; then args+=(--network "$RENDER_NETWORK"); fi
+  if with_video || [[ $(env_value SAHAYA_JOIN_RENDER_NETWORK false) == true ]]; then
+    args+=(--network "$RENDER_NETWORK")
+  fi
+  if [[ $(env_value SAHAYA_JOIN_LLM_NETWORK false) == true ]]; then args+=(--network sahaya-llm); fi
+  if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true ]]; then
+    local model device
+    model=$(resolve_path "$(env_value SAHAYA_ENHANCE_MODEL_DIR "$ROOT_DIR/.models/resemble-enhance/enhancer_stage2")")
+    device=$(env_value PODMAN_ENHANCE_GPU_DEVICE)
+    args+=(--device "$device" --volume "$model:/models/resemble-enhance:ro,z"
+      --env RESEMBLE_ENHANCE_RUN_DIR=/models/resemble-enhance)
+    if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then args+=(--group-add keep-groups); fi
+  fi
   while IFS= read -r endpoint; do
     args+=(--env "$endpoint")
   done < <(container_endpoint_defaults)
@@ -312,7 +330,9 @@ run_app() {
 
 start_stack() {
   require_podman
-  "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR"
+  local scope=()
+  if [[ "$COMMAND" == models-start ]]; then scope+=(--models-only); fi
+  "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR" ${scope[@]+"${scope[@]}"}
   load_podman_options
   # Podman's :U mount owns the app and database directories after the first run.
   (umask 077; mkdir -p "$DATA_DIR/app" "$DATA_DIR/cache/huggingface" "$DATA_DIR/postgres")
@@ -325,7 +345,7 @@ start_stack() {
   if needs_qwen; then run_qwen; fi
   if with_postgres; then run_postgres; fi
   if with_video; then run_render; fi
-  run_app
+  if [[ "$COMMAND" == start ]]; then run_app; fi
   printf 'Sahaya started. Check readiness with: %s status\n' "$0"
 }
 
@@ -383,8 +403,8 @@ backup_data() {
 case "$COMMAND" in
   preflight) exec "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR" ;;
   gpu-check) gpu_check ;;
-  build) build_images ;;
-  start) start_stack ;;
+  build|models-build) build_images ;;
+  start|models-start) start_stack ;;
   stop) stop_stack ;;
   restart) restart_stack ;;
   status) status_stack ;;

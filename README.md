@@ -127,8 +127,8 @@ https://github.com/user-attachments/assets/8f3f1e5f-1468-4e93-8054-afeeea683a61
 
 Sahaya runs on Docker Compose, rootless Podman, or native Node.js. On managed Linux and HPC hosts,
 prefer rootless Podman. The quick start runs the application without bundled GPU services.
-See the [production deployment guide](docs/DEPLOYMENT.md) for prerequisites, configuration,
-feature parity, private model services, Quadlet, backups and acceptance checks.
+Start the private vLLM gateway and configure its endpoint before launching the app.
+[Production deployment guide](docs/DEPLOYMENT.md).
 
 ```bash
 umask 077
@@ -363,7 +363,7 @@ Or manually:
 
 For the short newcomer flow and runtime comparison, see
 [Sahaya container deployment](#sahaya-container-deployment). Podman users should follow the
-[production Podman instructions](docs/DEPLOYMENT.md#native-rootless-podman); `podman compose` is not required.
+[production Podman instructions](docs/DEPLOYMENT.md#5-deploy-sahaya-with-podman); `podman compose` is not required.
 
 The default Compose stack is intentionally API-only: one Sahaya/OpenMAIC app
 container with durable server-owned data. It does not download or start a local

@@ -1,0 +1,13 @@
+{
+  "image": "localhost/sahaya-vllm:0.28.0-nccl2.32.3",
+  "cache_dir": "../../.models/hf",
+  "token_file": "./gateway-token",
+  "pipeline_parallel": 4,
+  "tensor_parallel": 1,
+  "max_context": 16384,
+  "max_concurrent": 2,
+  "gpu_memory_utilization": 0.90,
+  "gateway_bind": "127.0.0.1",
+  "gateway_port": 8000,
+  "replicas": [{"port": 8001, "devices": []}]
+}

@@ -33,11 +33,11 @@ ENV_FILE=$(cd "$(dirname "$ENV_FILE")" && pwd)/$(basename "$ENV_FILE")
 
 DATA_DIR=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")}")
 MODE=${MODE:-$(env_value SAHAYA_MODE basic)}
-case "$MODE" in basic | ming | gemma-ming | full) ;; *) printf 'Unsupported mode: %s\n' "$MODE" >&2; exit 2 ;; esac
+case "$MODE" in basic | ming | tts | gemma-ming | full) ;; *) printf 'Unsupported mode: %s\n' "$MODE" >&2; exit 2 ;; esac
 
-needs_ming() { [[ "$MODE" == ming || "$MODE" == gemma-ming || "$MODE" == full ]]; }
+needs_ming() { [[ "$MODE" == ming || "$MODE" == tts || "$MODE" == gemma-ming || "$MODE" == full ]]; }
 needs_gemma() { [[ "$MODE" == gemma-ming || "$MODE" == full ]]; }
-needs_qwen() { [[ "$MODE" == full ]]; }
+needs_qwen() { [[ "$MODE" == tts || "$MODE" == full ]]; }
 quadlet_gpu_args() {
   local device=$1
   if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then
@@ -109,6 +109,22 @@ if needs_gemma; then dependencies+=" sahaya-gemma.service"; wants+=" sahaya-gemm
 if needs_ming; then dependencies+=" sahaya-ming.service"; wants+=" sahaya-ming.service"; fi
 if needs_qwen; then dependencies+=" sahaya-qwen.service"; wants+=" sahaya-qwen.service"; fi
 
+app_networks=
+if [[ $(env_value SAHAYA_JOIN_LLM_NETWORK false) == true ]]; then app_networks="Network=sahaya-llm"; fi
+if [[ $(env_value SAHAYA_JOIN_RENDER_NETWORK false) == true ]]; then
+  app_networks+=$'\nNetwork=sahaya-render'
+fi
+enhancement_settings=
+if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true ]]; then
+  model=$(resolve_path "$(env_value SAHAYA_ENHANCE_MODEL_DIR "$ROOT_DIR/.models/resemble-enhance/enhancer_stage2")")
+  if [[ "$model" == *[$'\n%"\\:']* ]]; then printf '%s\n' 'Invalid Quadlet enhancement model path.' >&2; exit 1; fi
+  enhancement_settings=$(printf '%s\n' \
+    "AddDevice=$(env_value PODMAN_ENHANCE_GPU_DEVICE)" \
+    "Environment=RESEMBLE_ENHANCE_RUN_DIR=/models/resemble-enhance" \
+    "Volume=$model:/models/resemble-enhance:ro,z")
+  if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then enhancement_settings+=$'\nGroupAdd=keep-groups'; fi
+fi
+
 bind=$(env_value SAHAYA_HTTP_BIND 127.0.0.1)
 port=$(env_value SAHAYA_HTTP_PORT 3000)
 cat >"$UNIT_DIR/sahaya-app.container" <<EOF
@@ -131,6 +147,8 @@ $(container_endpoint_defaults | sed 's/^/Environment=/')
 $app_limit_setting
 Network=sahaya-app.network
 Network=sahaya-inference.network
+$app_networks
+$enhancement_settings
 PublishPort=$bind:$port:3000
 Volume=$DATA_DIR/app:/app/data:U,z
 RunInit=true

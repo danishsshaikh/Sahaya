@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Manage private vLLM replicas and an HAProxy gateway with Podman or Docker."""
+import argparse
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+MODEL = "Qwen/Qwen3.8-27B-FP8"
+REVISION = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81"
+SNAPSHOT = f"models--Qwen--Qwen3.8-27B-FP8/snapshots/{REVISION}"
+HAPROXY = "docker.io/library/haproxy:3.2.13-alpine@sha256:5314c30b9908c0edc608eb9ae99bb1c1a4fcb9e52cebbea8f5ec3df128fc7f04"
+CLIENT_NETWORK = "sahaya-llm"
+BACKEND_NETWORK = "sahaya-llm-backend"
+GATEWAY = "sahaya-llm-gateway"
+REPLICA_LABEL = "org.sahaya.llm=replica"
+UUID = re.compile(r"(?:MIG|GPU)-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+
+
+def validate(config):
+    for key, minimum, maximum in [
+        ("pipeline_parallel", 1, 64), ("tensor_parallel", 1, 64),
+        ("max_context", 1, 262144), ("max_concurrent", 1, 1024), ("gateway_port", 1024, 65535),
+    ]:
+        if type(config[key]) is not int or not minimum <= config[key] <= maximum:
+            raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
+    utilization = config["gpu_memory_utilization"]
+    if type(utilization) not in (int, float) or not 0 < utilization <= 1:
+        raise ValueError("gpu_memory_utilization must be in (0, 1]")
+    address = ipaddress.IPv4Address(config["gateway_bind"])
+    if not address.is_loopback:
+        if not any(address in ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise ValueError("The gateway must bind to loopback or an explicit private IPv4 address")
+    if config["image"] != "localhost/sahaya-vllm:0.28.0-nccl2.32.3" and not re.fullmatch(
+        r"[A-Za-z0-9_./:-]+@sha256:[a-f0-9]{64}", config["image"]
+    ):
+        raise ValueError("Use the local image built by this stack or a digest-pinned vLLM image")
+    replicas = config["replicas"]
+    if not isinstance(replicas, list) or not 1 <= len(replicas) <= 32:
+        raise ValueError("Configure between 1 and 32 replicas")
+    expected = config["pipeline_parallel"] * config["tensor_parallel"]
+    reserved = config.get("reserved_devices", [])
+    if not isinstance(reserved, list) or any(not isinstance(d, str) or not UUID.fullmatch(d) for d in reserved):
+        raise ValueError("reserved_devices must contain GPU/MIG UUIDs assigned to other services")
+    seen = {device.lower() for device in reserved}
+    ports = {config["gateway_port"]}
+    for index, replica in enumerate(replicas, 1):
+        port, devices = replica["port"], replica["devices"]
+        if type(port) is not int or not 1024 <= port <= 65535 or port in ports:
+            raise ValueError(f"Replica {index} requires a unique port between 1024 and 65535")
+        ports.add(port)
+        if not isinstance(devices, list) or len(devices) != expected:
+            raise ValueError(f"Replica {index} requires exactly {expected} explicitly allocated GPU UUIDs")
+        kinds = set()
+        for device in devices:
+            if not isinstance(device, str) or not UUID.fullmatch(device):
+                raise ValueError("Use GPU- or MIG- UUIDs from the approved CDI allocation, never indices or all")
+            if device.lower() in seen:
+                raise ValueError(f"Overlapping device assignment on replica {index}: {device}")
+            seen.add(device.lower())
+            kinds.add(device.split("-")[0])
+        if len(kinds) > 1:
+            raise ValueError("Mixing whole GPUs and MIG slices in one replica is unsupported")
+    return replicas
+
+
+def validate_parent_allocations(inventory, allocated):
+    """A whole GPU assignment cannot overlap a slice of the same GPU."""
+    selected = {device.lower() for device in allocated}
+    parent = None
+    for line in inventory.splitlines():
+        if line.startswith("GPU "):
+            identity = UUID.search(line)
+            parent = identity.group().lower() if identity else None
+        elif parent in selected and (identity := UUID.search(line)):
+            if identity.group().lower() in selected:
+                raise ValueError("A MIG assignment overlaps an allocated whole parent GPU")
+
+
+def proxy_config(replicas, port):
+    servers = "\n".join(
+        f"  server replica{i} sahaya-vllm-{i}:{replica['port']} check resolvers engine init-addr none"
+        for i, replica in enumerate(replicas, 1)
+    )
+    return f"""defaults
+  mode http
+  timeout connect 3s
+  timeout check 2s
+  timeout client 10m
+  timeout server 10m
+  timeout http-request 30s
+  timeout queue 30s
+  retries 0
+
+resolvers engine
+  parse-resolv-conf
+  hold valid 5s
+
+frontend llm
+  bind :{port}
+  http-request return status 503 if {{ path /health }} {{ nbsrv(qwen) lt 1 }}
+  http-request return status 200 content-type text/plain string ok if {{ path /health }}
+  http-request deny deny_status 404 unless {{ path /v1/models /v1/chat/completions }}
+  default_backend qwen
+
+backend qwen
+  balance leastconn
+  option httpchk GET /health
+  http-check expect status 200
+  default-server inter 3s fall 2 rise 2 init-state fully-down
+{servers}
+"""
+
+
+def replica_args(config, replica):
+    return [
+        f"/weights/{SNAPSHOT}", "--served-model-name", MODEL,
+        "--host", "0.0.0.0", "--port", str(replica["port"]),
+        "--pipeline-parallel-size", str(config["pipeline_parallel"]),
+        "--tensor-parallel-size", str(config["tensor_parallel"]),
+        "--distributed-executor-backend", "mp", "--model-impl", "vllm", "--disable-custom-all-reduce",
+        "--quantization", "fp8", "--cpu-offload-gb", "0",
+        "--max-model-len", str(config["max_context"]),
+        "--max-num-seqs", str(config["max_concurrent"]),
+        "--gpu-memory-utilization", str(config["gpu_memory_utilization"]),
+        "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
+        "--default-chat-template-kwargs", '{"enable_thinking":false}',
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["build", "validate", "preflight", "start", "stop", "config"])
+    parser.add_argument("--config", type=Path, default=ROOT / "replicas.json")
+    parser.add_argument("--engine", choices=["podman", "docker"], default="podman")
+    parser.add_argument("--oci-runtime", help="Optional configured Podman OCI runtime")
+    parser.add_argument("--keep-groups", action="store_true", help="Use crun supplementary device groups")
+    parser.add_argument("--replace-stopped", action="store_true", help="Recreate stopped containers owned by this stack")
+    args = parser.parse_args()
+    engine = [args.engine]
+    if args.oci_runtime:
+        if args.engine != "podman":
+            parser.error("--oci-runtime is for Podman")
+        engine += ["--runtime", args.oci_runtime]
+
+    if args.keep_groups and args.engine != "podman":
+        parser.error("--keep-groups is a Podman/crun option")
+
+    def run(*command, **kwargs):
+        return subprocess.run([*engine, *command], check=True, text=True, **kwargs)
+
+    def names(label, all_containers=True):
+        return run("ps", "-aq" if all_containers else "-q", "--filter", f"label={label}", capture_output=True).stdout.split()
+
+    def remove(ids):
+        if ids:
+            run("rm", "-f", *ids)
+
+    try:
+        if args.action == "build":
+            run("build", "-t", "localhost/sahaya-vllm:0.28.0-nccl2.32.3", str(ROOT))
+            run("pull", HAPROXY)
+            return
+        if args.action == "stop":
+            remove(names("org.sahaya.llm=gateway"))
+            remove(names(REPLICA_LABEL))
+            return
+        config = json.loads(args.config.read_text())
+        replicas = validate(config)
+        gateway = proxy_config(replicas, config["gateway_port"])
+        if args.action == "config":
+            print(gateway, end="")
+            return
+        if args.action == "validate":
+            print(f"Validated {len(replicas)} allocations. GPU compatibility requires preflight.")
+            return
+
+        if args.engine == "podman":
+            host = run("info", "--format", "{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.OCIRuntime.Name}}",
+                       capture_output=True).stdout.split()
+            if host[:2] != ["true", "v2"]:
+                raise ValueError("The LLM launcher expects rootless Podman with cgroup v2")
+            if args.keep_groups and host[2:] != ["crun"]:
+                raise ValueError("--keep-groups requires crun")
+        cache = (args.config.parent / config["cache_dir"]).resolve()
+        if not (cache / SNAPSHOT / "model.safetensors.index.json").is_file():
+            raise ValueError("Download the pinned FP8 checkpoint to cache_dir before preflight")
+        weights = [
+            "--volume", f"{cache}:/weights:ro,z",
+            "-e", "HF_HUB_OFFLINE=1", "-e", "TRANSFORMERS_OFFLINE=1",
+            "-e", "NCCL_MNNVL_ENABLE=0", "-e", "NCCL_IB_DISABLE=1",
+            "-e", "VLLM_NO_USAGE_STATS=1", "-e", "NVIDIA_VISIBLE_DEVICES=void",
+        ]
+        # Stop this stack before probing or changing allocations. Probes must see
+        # the free memory available to the new replica, not a live worker.
+        if args.action == "start" and args.replace_stopped:
+            for label in (REPLICA_LABEL, "org.sahaya.llm=gateway"):
+                if names(label, all_containers=False):
+                    raise ValueError("Stop the running LLM stack first")
+            for label in ("org.sahaya.llm=gateway", REPLICA_LABEL):
+                ids = names(label)
+                if ids:
+                    run("rm", *ids)
+        if names(REPLICA_LABEL) or names("org.sahaya.llm=gateway"):
+            raise ValueError("Stop the existing LLM stack before running preflight or start")
+        token = None
+        if args.action == "start":
+            token_file = (args.config.parent / config["token_file"]).resolve()
+            if token_file.stat().st_mode & 0o077:
+                raise ValueError("The gateway token file must be private (chmod 600)")
+            token = token_file.read_text().strip()
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{32,}", token):
+                raise ValueError("The token file must contain a strong, single-line bearer token")
+        available = set(subprocess.run(["nvidia-ctk", "cdi", "list"], check=True, text=True,
+                                       capture_output=True).stdout.split())
+        inventory = subprocess.run(["nvidia-smi", "-L"], check=True, capture_output=True, text=True).stdout
+        allocated = [device for replica in replicas for device in replica["devices"]]
+        validate_parent_allocations(inventory, allocated + config.get("reserved_devices", []))
+        for replica in replicas:
+            for device in replica["devices"]:
+                if f"nvidia.com/gpu={device}" not in available:
+                    raise ValueError(f"Allocated device {device} is missing from CDI")
+        for replica in replicas:
+            devices = [f"--device=nvidia.com/gpu={device}" for device in replica["devices"]]
+            if args.keep_groups:
+                devices += ["--group-add", "keep-groups"]
+            replica["gpu_args"] = devices
+            probe = "sahaya-vllm-probe-" + secrets.token_hex(6)
+            try:
+                run("run", "--rm", "--name", probe, "--pull=never", "--network=none",
+                    "--shm-size=4g", *devices, *weights, "-e", "NCCL_SOCKET_IFNAME=lo",
+                    "--volume", f"{ROOT / 'gpu-probe.py'}:/gpu-probe.py:ro,z",
+                    "--entrypoint", "python3", config["image"],
+                    "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={len(devices)}",
+                    "/gpu-probe.py", ",".join(replica["devices"]), f"/weights/{SNAPSHOT}",
+                    str(config["pipeline_parallel"]), str(config["max_context"]),
+                    str(config["gpu_memory_utilization"]), timeout=150)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                raise ValueError("GPU preflight failed. Check CUDA enumeration, loaded NCCL, free memory and PP support.") from None
+            finally:
+                subprocess.run([*engine, "rm", "-f", probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if args.action == "preflight":
+            return
+
+        for name, internal in [(CLIENT_NETWORK, False), (BACKEND_NETWORK, True)]:
+            inspection = subprocess.run([*engine, "network", "inspect", name], capture_output=True, text=True)
+            if inspection.returncode:
+                run("network", "create", *(["--internal"] if internal else []), name)
+            else:
+                settings = json.loads(inspection.stdout)[0]
+                if bool(settings.get("internal", settings.get("Internal"))) != internal:
+                    raise ValueError(f"Network {name} has the wrong isolation setting")
+        try:
+            for index, replica in enumerate(replicas, 1):
+                run("run", "-d", "--pull=never", "--restart=unless-stopped",
+                    "--name", f"sahaya-vllm-{index}", "--label", REPLICA_LABEL,
+                    "--network", BACKEND_NETWORK, "--shm-size=4g", *replica["gpu_args"], *weights,
+                    "--volume", f"sahaya-vllm-cache-{index}:/root/.cache/vllm",
+                    "-e", "VLLM_CACHE_ROOT=/root/.cache/vllm",
+                    "-e", "VLLM_API_KEY", config["image"], *replica_args(config, replica),
+                    env={**os.environ, "VLLM_API_KEY": token})
+            # The generated gateway configuration contains no credentials.
+            config_path = args.config.resolve().with_suffix(".haproxy.cfg")
+            with tempfile.NamedTemporaryFile(mode="w", dir=config_path.parent, delete=False) as file:
+                file.write(gateway)
+            os.chmod(file.name, 0o644)  # no secrets; HAProxy's non-root UID must read it
+            os.replace(file.name, config_path)
+            run("run", "--rm", "--pull=never", "--network", BACKEND_NETWORK,
+                "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z",
+                "--entrypoint", "haproxy", HAPROXY, "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg")
+            publish = f"{config['gateway_bind']}:{config['gateway_port']}:{config['gateway_port']}"
+            run("run", "-d", "--pull=never", "--restart=unless-stopped",
+                "--name", GATEWAY, "--label", "org.sahaya.llm=gateway",
+                "--network", CLIENT_NETWORK, "--network", BACKEND_NETWORK, "-p", publish,
+                "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z", HAPROXY)
+        except (subprocess.SubprocessError, OSError):
+            remove(names("org.sahaya.llm=gateway"))
+            remove(names(REPLICA_LABEL))
+            raise
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"LLM deployment failed: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

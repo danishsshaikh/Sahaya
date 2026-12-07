@@ -1,6 +1,6 @@
 # Deploy Sahaya with Podman
 
-For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#native-rootless-podman).
+For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#5-deploy-sahaya-with-podman).
 
 This is the first-class path for a university Linux server that already uses Podman. Docker and a
 Compose provider are not required. Sahaya uses native Podman commands because `podman compose` is a

@@ -1,0 +1,7 @@
+# Preserve the official CUDA 12.4 PyTorch stack.
+torch==2.6.0
+torchaudio==2.6.0
+torchvision==0.21.0
+deepspeed==0.16.7
+numpy==1.26.4
+librosa==0.10.2.post1

@@ -1,0 +1,17 @@
+services:
+  openmaic:
+    build:
+      target: runner-enhance
+      args:
+        APP_BASE_IMAGE: node:22.22.3-bookworm-slim
+    environment:
+      RESEMBLE_ENHANCE_RUN_DIR: /models/resemble-enhance
+    volumes:
+      - ${SAHAYA_ENHANCE_MODEL_DIR:-./.models/resemble-enhance/enhancer_stage2}:/models/resemble-enhance:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ['${ENHANCE_GPU_DEVICE:-unconfigured}']
+              capabilities: [gpu]

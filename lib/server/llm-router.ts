@@ -169,7 +169,8 @@ function endpoint(role: 'PRIMARY' | 'SECONDARY' | 'FALLBACK', inherited?: Endpoi
 }
 
 function loadConfig(): Config | undefined {
-  if (process.env.LLM_ROUTER_ENABLED !== 'true') return undefined;
+  if (process.env.SAHAYA_LLM_MODE === 'gateway' || process.env.LLM_ROUTER_ENABLED !== 'true')
+    return undefined;
   const initialMs = positiveInt('LLM_ROUTER_INITIAL_TIMEOUT_MS', 60_000);
   const primary = endpoint('PRIMARY');
   const secondary = process.env.LLM_ROUTER_SECONDARY_MODEL?.trim()

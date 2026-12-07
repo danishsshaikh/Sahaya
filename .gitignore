@@ -97,3 +97,8 @@ e2e/screenshots/
 # local e2e screenshots for #619 review
 e2e/__screenshots-619/
 /.playwright-mcp/
+
+# Local vLLM deployment and gateway material
+/deploy/llm/replicas.json
+/deploy/llm/*.haproxy.cfg
+/deploy/llm/gateway-token

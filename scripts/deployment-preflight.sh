@@ -5,6 +5,7 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 RUNTIME=auto
 MODE=basic
 QUADLET=false
+MODELS_ONLY=false
 ENV_FILE="$ROOT_DIR/.env"
 DATA_DIR=
 errors=0
@@ -15,9 +16,10 @@ usage() {
     'Usage: scripts/deployment-preflight.sh [options]' \
     '' \
     '  --runtime auto|docker|podman' \
-    '  --mode basic|ming|gemma-ming|full' \
+    '  --mode basic|ming|tts|gemma-ming|full' \
     '  --quadlet             Check rootless Quadlet requirements' \
     '  --env-file PATH' \
+    '  --models-only        Check independent model service deployment' \
     '  --data-dir PATH      Check an alternate Podman data root' \
     '' \
     'This command is read-only: it does not pull images, download models, change' \
@@ -42,6 +44,10 @@ while (($#)); do
       ENV_FILE=${2:-}
       shift 2
       ;;
+    --models-only)
+      MODELS_ONLY=true
+      shift
+      ;;
     --data-dir)
       DATA_DIR=${2:-}
       shift 2
@@ -59,7 +65,7 @@ while (($#)); do
 done
 
 case "$MODE" in
-  basic | ming | gemma-ming | full) ;;
+  basic | ming | tts | gemma-ming | full) ;;
   *)
     printf 'ERROR: unsupported mode %s\n' "$MODE" >&2
     exit 2
@@ -159,7 +165,7 @@ case "$RUNTIME" in
       fi
       IFS='|' read -r cgroups rootless oci_runtime controllers <<<"$host_info"
       ok "Podman reports OCI runtime $oci_runtime (rootless: $rootless)."
-      if [[ "$MODE" != basic && $(env_value PODMAN_KEEP_GROUPS) == true && "${oci_runtime##*/}" != crun ]]; then
+      if [[ ( "$MODE" != basic || $(env_value SAHAYA_WITH_ENHANCEMENT) == true ) && $(env_value PODMAN_KEEP_GROUPS) == true && "${oci_runtime##*/}" != crun ]]; then
         fail 'PODMAN_KEEP_GROUPS=true requires crun. Confirm the configured runtime and host-approved device access.'
       fi
       if [[ "$QUADLET" == true ]]; then
@@ -240,7 +246,24 @@ else
 fi
 
 router_enabled=$(env_value LLM_ROUTER_ENABLED false)
-if [[ "$router_enabled" == true ]]; then
+llm_mode=$(env_value SAHAYA_LLM_MODE legacy)
+if [[ "$MODELS_ONLY" == true ]]; then
+  ok 'Application LLM configuration is checked on the app host.'
+elif [[ "$llm_mode" == gateway ]]; then
+  require_env OPENAI_BASE_URL
+  require_env OPENAI_API_KEY
+  if [[ $(env_value OPENAI_BASE_URL) == 'https://api.openai.com/'* ]]; then
+    fail 'Configure the private vLLM gateway in OPENAI_BASE_URL.'
+  fi
+  if [[ $(env_value DEFAULT_MODEL) != 'openai:Qwen/Qwen3.8-27B-FP8' ]]; then
+    fail 'Gateway mode requires DEFAULT_MODEL=openai:Qwen/Qwen3.8-27B-FP8.'
+  fi
+  if [[ $(env_value OPENAI_MODELS) != 'Qwen/Qwen3.8-27B-FP8' ]]; then
+    fail 'Gateway mode requires OPENAI_MODELS=Qwen/Qwen3.8-27B-FP8.'
+  fi
+elif [[ "$llm_mode" != legacy ]]; then
+  fail 'SAHAYA_LLM_MODE must be gateway or legacy.'
+elif [[ "$router_enabled" == true ]]; then
   require_env LLM_ROUTER_PRIMARY_MODEL
   require_env LLM_ROUTER_PRIMARY_BASE_URL
   require_env LLM_ROUTER_FALLBACK_MODEL
@@ -277,8 +300,25 @@ fi
 needs_ming=false
 needs_gemma=false
 needs_qwen=false
+needs_enhance=false
+if [[ "$MODELS_ONLY" != true && $(env_value SAHAYA_WITH_ENHANCEMENT) == true ]]; then
+  needs_enhance=true
+  enhance_dir=$(resolve_path "$(env_value SAHAYA_ENHANCE_MODEL_DIR "$ROOT_DIR/.models/resemble-enhance/enhancer_stage2")")
+  for file in hparams.yaml ds/G/latest ds/G/default/mp_rank_00_model_states.pt; do
+    [[ -r "$enhance_dir/$file" ]] || fail "Resemble Enhance weights are incomplete: $file"
+  done
+fi
+if [[ "$MODELS_ONLY" != true && "$RUNTIME" == podman ]]; then
+  if [[ $(env_value SAHAYA_JOIN_LLM_NETWORK) == true ]]; then
+    podman network exists sahaya-llm || fail 'Start the same-host LLM stack before joining sahaya-llm.'
+  fi
+  if [[ $(env_value SAHAYA_JOIN_RENDER_NETWORK) == true && $(env_value SAHAYA_WITH_VIDEO) != true ]]; then
+    podman network exists sahaya-render || fail 'Start the separate renderer before joining sahaya-render.'
+  fi
+fi
 case "$MODE" in
   ming) needs_ming=true ;;
+  tts) needs_ming=true; needs_qwen=true ;;
   gemma-ming)
     needs_ming=true
     needs_gemma=true
@@ -315,7 +355,7 @@ if [[ "$needs_gemma" == true ]]; then
   fi
 fi
 
-if [[ "$MODE" != basic ]]; then
+if [[ "$MODE" != basic || "$needs_enhance" == true ]]; then
   if [[ "$RUNTIME" == podman ]]; then
     if ! command -v nvidia-ctk >/dev/null 2>&1; then
       fail 'nvidia-ctk is required to verify Podman CDI devices; ask university IT to install NVIDIA Container Toolkit'
@@ -329,7 +369,8 @@ if [[ "$MODE" != basic ]]; then
       for pair in \
         "Gemma:PODMAN_GEMMA_GPU_DEVICE:$needs_gemma" \
         "Ming:PODMAN_MING_GPU_DEVICE:$needs_ming" \
-        "Qwen:PODMAN_QWEN_GPU_DEVICE:$needs_qwen"; do
+        "Qwen:PODMAN_QWEN_GPU_DEVICE:$needs_qwen" \
+        "Enhancement:PODMAN_ENHANCE_GPU_DEVICE:$needs_enhance"; do
         IFS=: read -r label key required <<<"$pair"
         [[ "$required" == true ]] || continue
         device=$(env_value "$key")
@@ -350,7 +391,8 @@ if [[ "$MODE" != basic ]]; then
     for pair in \
       "Gemma:GEMMA_GPU_DEVICE:$needs_gemma" \
       "Ming:MING3_GPU_DEVICE:$needs_ming" \
-      "Qwen:QWEN3_TTS_GPU_DEVICE:$needs_qwen"; do
+      "Qwen:QWEN3_TTS_GPU_DEVICE:$needs_qwen" \
+      "Enhancement:ENHANCE_GPU_DEVICE:$needs_enhance"; do
       IFS=: read -r label key required <<<"$pair"
       [[ "$required" == true ]] || continue
       device=$(env_value "$key")

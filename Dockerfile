@@ -1,15 +1,16 @@
 # syntax=docker/dockerfile:1
 
 # ---- Stage 1: Base ----
-FROM node:22-alpine AS base
+ARG APP_BASE_IMAGE=node:22-alpine
+FROM ${APP_BASE_IMAGE} AS base
 
 ARG ALPINE_MIRROR=""
 ARG NPM_REGISTRY=""
 
-RUN if [ -n "$ALPINE_MIRROR" ]; then \
+RUN if [ -n "$ALPINE_MIRROR" ] && command -v apk >/dev/null; then \
       sed -i "s|dl-cdn.alpinelinux.org|$ALPINE_MIRROR|g" /etc/apk/repositories; \
     fi && \
-    apk add --no-cache libc6-compat
+    if command -v apk >/dev/null; then apk add --no-cache libc6-compat; fi
 
 RUN npm_registry="$NPM_REGISTRY"; \
     while [ "${npm_registry%/}" != "$npm_registry" ]; do \
@@ -29,7 +30,13 @@ FROM base AS deps
 ARG NPM_REGISTRY
 
 # Native build tools for sharp, @napi-rs/canvas
-RUN apk add --no-cache python3 build-base g++ cairo-dev pango-dev jpeg-dev giflib-dev librsvg-dev
+RUN if command -v apk >/dev/null; then \
+      apk add --no-cache python3 build-base g++ cairo-dev pango-dev jpeg-dev giflib-dev librsvg-dev; \
+    else \
+      apt-get update && apt-get install -y --no-install-recommends \
+        python3 build-essential pkg-config libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/ ./packages/
@@ -118,7 +125,37 @@ COPY --from=deps /app/public/vendor ./public/vendor
 
 RUN pnpm build
 
-# ---- Stage 4: Runner ----
+# Optional glibc app with the existing in-process enhancement worker.
+# Build the standalone application with APP_BASE_IMAGE=node:22.22.3-bookworm-slim.
+FROM docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel@sha256:0cf3402e946b7c384ba943ee05c90b4c5a4a05227923921f2b0918c011cfaf56 AS runner-enhance
+WORKDIR /app
+ENV NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000 \
+    RESEMBLE_ENHANCE_PYTHON=/opt/conda/bin/python \
+    RESEMBLE_ENHANCE_RUN_DIR=/models/resemble-enhance \
+    HOME=/home/nextjs
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl ffmpeg git wget libcairo2 libpango-1.0-0 libpangocairo-1.0-0 \
+      libjpeg8 libgif7 librsvg2-2 libsndfile1 && rm -rf /var/lib/apt/lists/*
+COPY services/resemble-enhance/requirements.txt services/resemble-enhance/container-constraints.txt /tmp/resemble/
+RUN DS_BUILD_OPS=0 /opt/conda/bin/python -m pip install --no-cache-dir \
+      -c /tmp/resemble/container-constraints.txt -r /tmp/resemble/requirements.txt && \
+    /opt/conda/bin/python -m pip check
+COPY --from=builder /usr/local/bin/node /usr/local/bin/node
+RUN groupadd --gid 1001 nodejs && useradd --uid 1001 --gid 1001 --create-home nextjs && \
+    install -d -o 1001 -g 1001 /app/data
+COPY --from=builder /app/public ./public
+COPY --from=builder --chown=1001:1001 /app/.next/standalone ./
+COPY --from=builder --chown=1001:1001 /app/.next/static ./.next/static
+COPY services/resemble-enhance/worker.py ./services/resemble-enhance/worker.py
+RUN node --version && /opt/conda/bin/python -c \
+      'import torch, torchaudio; from resemble_enhance.enhancer.inference import load_enhancer'
+USER 1001:1001
+EXPOSE 3000
+HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=10 \
+  CMD wget -q -O /dev/null http://127.0.0.1:3000/api/health || exit 1
+CMD ["node", "server.js"]
+
+# ---- Standard Alpine runner ----
 FROM node:22-alpine AS runner
 
 ARG ALPINE_MIRROR=""

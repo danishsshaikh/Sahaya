@@ -1,6 +1,6 @@
 # Sahaya container deployment: getting started
 
-For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#repository-and-production-configuration).
+For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#2-clone-and-configure).
 
 Sahaya turns a topic or document into an interactive classroom with slides, activities, narration,
 and optional authorized Teaching Voice cloning. The same repository supports Docker and Podman;

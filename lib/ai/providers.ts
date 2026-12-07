@@ -2233,6 +2233,10 @@ export function getModel(config: ModelConfig): ModelWithInfo {
         (usesCustomOpenAIBaseUrl(config.baseUrl) && !usesOpenAIResponses);
       if (usesCompatTransport) {
         const providerId = config.providerId;
+        const qwenVllm =
+          providerId === 'openai' &&
+          process.env.SAHAYA_LLM_MODE === 'gateway' &&
+          config.modelId === 'Qwen/Qwen3.8-27B-FP8';
         const compatFetch = async (url: RequestInfo | URL, init?: RequestInit) => {
           // Read thinking config from globalThis (set by thinking-context.ts)
           const thinkingCtx = (globalThis as Record<string, unknown>).__thinkingContext as
@@ -2291,9 +2295,9 @@ export function getModel(config: ModelConfig): ModelWithInfo {
             }
           }
           const normalizedReasoningResponse = streaming
-            ? wrapResponseWithReasoning(response)
-            : providerId === 'kimi' && config.modelId === 'kimi-k3'
-              ? await wrapJsonResponseWithReasoning(response)
+            ? wrapResponseWithReasoning(response, qwenVllm)
+            : qwenVllm || (providerId === 'kimi' && config.modelId === 'kimi-k3')
+              ? await wrapJsonResponseWithReasoning(response, qwenVllm)
               : response;
 
           if (providerId !== 'lemonade') {

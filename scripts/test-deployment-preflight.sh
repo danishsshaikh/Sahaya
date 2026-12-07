@@ -19,7 +19,8 @@ case "${1:-}" in
   --version) echo "podman version ${SAHAYA_TEST_PODMAN_VERSION:-5.4.0}" ;;
   info) echo "${SAHAYA_TEST_CGROUPS:-v2}|true|/usr/bin/runc|${SAHAYA_TEST_CONTROLLERS-memory pids}" ;;
   compose) exit 1 ;;
-  container|network) [[ ${2:-} != exists || ${SAHAYA_TEST_EXISTING:-false} == true ]] ;;
+  network) [[ ${2:-} != exists || ${SAHAYA_TEST_NETWORK_EXISTS:-${SAHAYA_TEST_EXISTING:-false}} == true ]] ;;
+  container) [[ ${2:-} != exists || ${SAHAYA_TEST_EXISTING:-false} == true ]] ;;
   *) exit 0 ;;
 esac
 EOF
@@ -285,3 +286,45 @@ grep -Fxq "EnvironmentFile=\"$quadlet_env\"" "$unit"
 if grep -q 'test-only' "$unit"; then exit 1; fi
 
 printf '%s\n' 'The reconciled environment reaches native, Podman build and runtime, and Quadlet paths.'
+
+cat >"$TEST_DIR/gateway-site.env" <<ENV
+SAHAYA_DATA_DIR=$TEST_DIR/data
+SAHAYA_LLM_MODE=gateway
+SAHAYA_JOIN_LLM_NETWORK=true
+OPENAI_BASE_URL=http://sahaya-llm-gateway:8000/v1
+OPENAI_MODELS=Qwen/Qwen3.8-27B-FP8
+DEFAULT_MODEL=openai:Qwen/Qwen3.8-27B-FP8
+OPENAI_API_KEY=synthetic-test-value
+ENV
+node "$ROOT_DIR/scripts/prepare-deployment-env.mjs" "$TEST_DIR/gateway-site.env" "$TEST_DIR/gateway.env" >/dev/null
+: >"$SAHAYA_TEST_TRACE"
+SAHAYA_TEST_EXISTING=true launcher basic gateway start >/dev/null
+grep -Eq '^run .*--network sahaya-llm ' "$SAHAYA_TEST_TRACE"
+grep -Fxq 'LLM_ROUTER_ENABLED=true' "$TEST_DIR/gateway.env"
+if grep -Eq '^LLM_ROUTER_(PRIMARY|SECONDARY|FALLBACK)_MODEL=' "$TEST_DIR/gateway.env"; then exit 1; fi
+: >"$SAHAYA_TEST_TRACE"
+launcher tts full models-build
+if grep -Eq '^pull .*llama|^build .*sahaya-app' "$SAHAYA_TEST_TRACE"; then exit 1; fi
+grep -Eq '^build .*sahaya-ming3-tts' "$SAHAYA_TEST_TRACE"
+grep -Eq '^build .*sahaya-qwen3-tts' "$SAHAYA_TEST_TRACE"
+printf '%s\n' 'The gateway preserves the HPC profile without legacy model tiers, and the TTS mode omits Gemma.'
+
+enhance_dir="$TEST_DIR/models/resemble"
+mkdir -p "$enhance_dir/ds/G/default"
+touch "$enhance_dir/hparams.yaml" "$enhance_dir/ds/G/latest" "$enhance_dir/ds/G/default/mp_rank_00_model_states.pt"
+cp "$TEST_DIR/gateway.env" "$TEST_DIR/enhance.env"
+cat >>"$TEST_DIR/enhance.env" <<ENV
+SAHAYA_WITH_ENHANCEMENT=true
+SAHAYA_ENHANCE_MODEL_DIR=$enhance_dir
+PODMAN_ENHANCE_GPU_DEVICE=nvidia.com/gpu=2
+ENV
+: >"$SAHAYA_TEST_TRACE"
+launcher basic enhance build
+SAHAYA_TEST_EXISTING=true launcher basic enhance start >/dev/null
+grep -Eq '^build .*--target runner-enhance --build-arg APP_BASE_IMAGE=node:22.22.3-bookworm-slim ' "$SAHAYA_TEST_TRACE"
+grep -Eq '^run .*--device nvidia.com/gpu=2 .*:/models/resemble-enhance:ro,z ' "$SAHAYA_TEST_TRACE"
+SAHAYA_TEST_NETWORK_EXISTS=true XDG_CONFIG_HOME="$TEST_DIR/config" launcher basic enhance quadlet-install >/dev/null
+grep -Fxq 'AddDevice=nvidia.com/gpu=2' "$unit"
+grep -Fxq 'Network=sahaya-llm' "$unit"
+if grep -q 'SecurityLabelDisable=true' "$unit"; then exit 1; fi
+printf '%s\n' 'Podman and Quadlet select the dedicated enhancement runtime and read-only checkpoint.'

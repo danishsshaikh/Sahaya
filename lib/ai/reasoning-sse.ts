@@ -109,7 +109,7 @@ export function restoreKimiReasoningInRequestBody(body: unknown): void {
  * `chat.completion.chunk`; it mutates and returns the same object with
  * `reasoning_content` folded into a `<think>…</think>` block in `content`.
  */
-export function createReasoningContentRewriter() {
+export function createReasoningContentRewriter(acceptReasoningAlias = false) {
   let open = false; // a <think> tag has been emitted
   let closed = false; // a matching </think> has been emitted
 
@@ -118,7 +118,8 @@ export function createReasoningContentRewriter() {
     const delta = choice?.delta;
     if (!delta) return chunk;
 
-    const rc = delta.reasoning_content;
+    const rc = delta.reasoning_content ?? (acceptReasoningAlias ? delta.reasoning : undefined);
+    if (acceptReasoningAlias) delete delta.reasoning;
     const reasoning = typeof rc === 'string' ? rc : '';
 
     if (reasoning !== '' && !closed) {
@@ -161,9 +162,12 @@ export function createReasoningContentRewriter() {
  * `[DONE]`, blank separators) and unparseable payloads pass through verbatim.
  * Buffers across read boundaries so a `data:` line split mid-JSON is handled.
  */
-export function wrapResponseWithReasoning(response: Response): Response {
+export function wrapResponseWithReasoning(
+  response: Response,
+  acceptReasoningAlias = false,
+): Response {
   if (!response.body) return response;
-  const rewrite = createReasoningContentRewriter();
+  const rewrite = createReasoningContentRewriter(acceptReasoningAlias);
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = '';
@@ -200,7 +204,10 @@ export function wrapResponseWithReasoning(response: Response): Response {
 }
 
 /** Recover non-streaming `message.reasoning_content` for the same middleware. */
-export async function wrapJsonResponseWithReasoning(response: Response): Promise<Response> {
+export async function wrapJsonResponseWithReasoning(
+  response: Response,
+  acceptReasoningAlias = false,
+): Promise<Response> {
   let body: unknown;
   try {
     body = await response.clone().json();
@@ -218,11 +225,14 @@ export async function wrapJsonResponseWithReasoning(response: Response): Promise
     const message = (choice as { message?: unknown }).message;
     if (!message || typeof message !== 'object') continue;
     const record = message as Record<string, unknown>;
-    if (typeof record.reasoning_content !== 'string' || record.reasoning_content === '') continue;
+    const reasoning =
+      record.reasoning_content ?? (acceptReasoningAlias ? record.reasoning : undefined);
+    if (typeof reasoning !== 'string' || reasoning === '') continue;
 
     const content = typeof record.content === 'string' ? record.content : '';
-    record.content = `<think>${record.reasoning_content}</think>${content}`;
+    record.content = `<think>${reasoning}</think>${content}`;
     delete record.reasoning_content;
+    if (acceptReasoningAlias) delete record.reasoning;
     changed = true;
   }
 

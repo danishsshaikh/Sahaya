@@ -126,6 +126,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('lets a single gateway own routing with the reconciled router switch set', () => {
+  vi.stubEnv('SAHAYA_LLM_MODE', 'gateway');
+  vi.stubEnv('LLM_ROUTER_ENABLED', 'true');
+  try {
+    expect(createLLMRouter('test-gateway')).toBeUndefined();
+    expect(() => createLLMRouter('test-gateway', { externalAllowed: false })).toThrow();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 describe('simulation fallback allocation', () => {
   beforeEach(() => {
     vi.useFakeTimers();

@@ -50,7 +50,7 @@ export function createGenerationTimingCollector(
 }
 
 export function shouldCollectLLMRouteTiming(): boolean {
-  return process.env.LLM_ROUTER_ENABLED === 'true';
+  return process.env.SAHAYA_LLM_MODE !== 'gateway' && process.env.LLM_ROUTER_ENABLED === 'true';
 }
 
 function latestRouteEvent(events: readonly LLMRouteTelemetry[]): LLMRouteTelemetry | undefined {

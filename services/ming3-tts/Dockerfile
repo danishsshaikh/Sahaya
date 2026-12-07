@@ -3,7 +3,7 @@
 # The official Ming source is supplied as the `ming-source` BuildKit context.
 # Keeping it outside this repository makes the exact upstream revision an
 # explicit operator choice and prevents runtime source/model downloads.
-ARG TTS_CUDA_BASE_IMAGE=pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+ARG TTS_CUDA_BASE_IMAGE=docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:77f17f843507062875ce8be2a6f76aa6aa3df7f9ef1e31d9d7432f4b0f563dee
 FROM ${TTS_CUDA_BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive \

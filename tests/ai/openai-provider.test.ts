@@ -94,6 +94,50 @@ describe('OpenAI provider defaults', () => {
     vi.unstubAllEnvs();
   });
 
+  it.each([false, true])(
+    'preserves vLLM Qwen reasoning on chat requests (stream=%s)',
+    async (stream) => {
+      vi.stubEnv('SAHAYA_LLM_MODE', 'gateway');
+      const response = stream
+        ? new Response(
+            'data: {"choices":[{"delta":{"reasoning":"work"}}]}\n\n' +
+              'data: {"choices":[{"delta":{"content":"answer"}}]}\n\n',
+            { headers: { 'content-type': 'text/event-stream' } },
+          )
+        : Response.json({ choices: [{ message: { reasoning: 'work', content: 'answer' } }] });
+      const fetchImpl = vi.fn(async () => response);
+      const modelId = 'Qwen/Qwen3.8-27B-FP8';
+      getModel({
+        providerId: 'openai',
+        modelId,
+        baseUrl: 'http://sahaya-llm-gateway:8000/v1',
+        apiKey: 'test-token',
+        fetchImpl: fetchImpl as typeof fetch,
+      });
+
+      const config = openAiMock.createOpenAI.mock.calls.at(-1)?.[0] as {
+        fetch: typeof fetch;
+        baseURL: string;
+      };
+      const payload = {
+        stream,
+        model: modelId,
+        response_format: { type: 'json_schema' },
+        tools: [],
+      };
+      const url = config.baseURL + '/chat/completions';
+      const result = await config.fetch(url, { method: 'POST', body: JSON.stringify(payload) });
+      const normalized = await result.text();
+      expect(fetchImpl).toHaveBeenCalledWith(
+        url,
+        expect.objectContaining({ body: JSON.stringify(payload) }),
+      );
+      expect(openAiMock.chat).toHaveBeenCalledWith(modelId);
+      expect(normalized).toContain('<think>work');
+      expect(normalized).toContain('</think>answer');
+    },
+  );
+
   it.each([
     ['gpt-5.6', 'GPT-5.6 Sol'],
     ['gpt-5.6-terra', 'GPT-5.6 Terra'],

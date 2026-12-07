@@ -1,6 +1,6 @@
 # University administrator guide
 
-For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#acceptance-backup-upgrade-and-recovery).
+For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#8-health-checks-updates-and-troubleshooting).
 
 This guide separates host administration from work a normal Sahaya deployment account can perform.
 It assumes a shared Linux/NVIDIA server and prefers rootless Podman.

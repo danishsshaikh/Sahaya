@@ -1,0 +1,99 @@
+"""Run inside the exact serving image with the replica's explicit GPU devices."""
+import ctypes
+from datetime import timedelta
+import json
+import os
+from pathlib import Path
+import sys
+from uuid import UUID
+
+import torch
+import torch.distributed as dist
+
+
+def cuda_devices():
+    driver = ctypes.CDLL("libcuda.so.1")
+    driver_version = ctypes.c_int()
+    if driver.cuInit(0) or driver.cuDriverGetVersion(ctypes.byref(driver_version)):
+        raise RuntimeError("Cannot initialize the host CUDA driver")
+    identities = []
+    for rank in range(torch.cuda.device_count()):
+        device = ctypes.c_int()
+        uuid = (ctypes.c_ubyte * 16)()
+        if driver.cuDeviceGet(ctypes.byref(device), rank) or driver.cuDeviceGetUuid_v2(uuid, device):
+            raise RuntimeError(f"Cannot identify CUDA device {rank}")
+        identities.append(str(UUID(bytes=bytes(uuid))))
+    return driver_version.value, identities
+
+
+def check_architecture(snapshot, pp, context):
+    from vllm import ModelRegistry
+    from vllm.config import ModelConfig
+    from vllm.model_executor.models.interfaces import supports_pp
+
+    config = json.loads((Path(snapshot) / "config.json").read_text())
+    if config.get("architectures") != ["Qwen3_5ForConditionalGeneration"]:
+        raise RuntimeError("Unexpected checkpoint architecture")
+    if config.get("quantization_config", {}).get("quant_method") != "fp8":
+        raise RuntimeError("The checkpoint must contain native FP8 quantization metadata")
+    metadata = ModelConfig(model=snapshot, model_impl="vllm", quantization="fp8", max_model_len=context)
+    implementation, _ = ModelRegistry.resolve_model_cls(config["architectures"], metadata)
+    if pp > 1 and not supports_pp(implementation):
+        raise RuntimeError("The installed model implementation lacks pipeline-parallel support")
+
+
+def main():
+    rank = int(os.environ["LOCAL_RANK"])
+    world = int(os.environ["WORLD_SIZE"])
+    requested = sys.argv[1].split(",")
+    snapshot, pp, context, utilization = sys.argv[2:]
+    cuda, visible = cuda_devices()
+    expected = [device.split("-", 1)[1].lower() for device in requested]
+    if len(visible) != world or set(visible) != set(expected):
+        raise RuntimeError(f"CUDA enumerated {visible}, expected exactly {expected}")
+
+    nccl = ctypes.CDLL(os.getenv("VLLM_NCCL_SO_PATH", "libnccl.so.2"))
+    version = ctypes.c_int()
+    if nccl.ncclGetVersion(ctypes.byref(version)):
+        raise RuntimeError("Cannot query the loaded NCCL library")
+    if any(device.startswith("MIG-") for device in requested) and world > 1:
+        if cuda < 13000 or version.value < 23100 or os.getenv("NCCL_MNNVL_ENABLE") != "0":
+            raise RuntimeError("Multi-rank MIG requires driver CUDA 13+, loaded NCCL 2.31+, and NCCL_MNNVL_ENABLE=0")
+    torch.cuda.set_device(rank)
+    free, total = torch.cuda.mem_get_info(rank)
+    gpu = torch.cuda.get_device_properties(rank)
+    print(json.dumps({
+        "rank": rank, "uuid": visible[rank], "device": gpu.name,
+        "free_mib": free // 2**20, "total_mib": total // 2**20,
+        "torch": torch.__version__, "torch_cuda": torch.version.cuda,
+        "driver_cuda": cuda, "nccl": version.value,
+    }), flush=True)
+    if gpu.major < 9 or free < total * float(utilization):
+        raise RuntimeError(f"Rank {rank} lacks Hopper FP8 support or sufficient free VRAM for the configured utilization")
+
+    if world > 1:
+        dist.init_process_group("nccl", timeout=timedelta(seconds=40))
+        try:
+            value = torch.tensor([rank + 1], device=f"cuda:{rank}")
+            dist.all_reduce(value)
+            if value.item() != world * (world + 1) // 2:
+                raise RuntimeError("NCCL all-reduce returned an incorrect result")
+            sent = torch.tensor([rank], device=f"cuda:{rank}")
+            received = torch.empty_like(sent)
+            ops = [
+                dist.P2POp(dist.isend, sent, (rank + 1) % world),
+                dist.P2POp(dist.irecv, received, (rank - 1) % world),
+            ]
+            for request in dist.batch_isend_irecv(ops):
+                request.wait()
+            if received.item() != (rank - 1) % world:
+                raise RuntimeError("NCCL point-to-point transfer returned an incorrect result")
+        finally:
+            dist.destroy_process_group()
+    if rank == 0:
+        check_architecture(snapshot, int(pp), int(context))
+        print("GPU visibility, communication and vLLM model registration verified.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

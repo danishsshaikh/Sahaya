@@ -55,8 +55,13 @@ class EnhanceRuntime:
             self.torch = torch
             self.torchaudio = torchaudio
             self.enhance = enhance
+            self.run_dir = os.getenv("RESEMBLE_ENHANCE_RUN_DIR") or None
+            if self.run_dir:
+                required = ["hparams.yaml", "ds/G/latest", "ds/G/default/mp_rank_00_model_states.pt"]
+                if not all((Path(self.run_dir) / name).is_file() for name in required):
+                    raise RuntimeError("Resemble Enhance checkpoint is incomplete; provision the pinned snapshot")
             # The official loader and inference entry point both cache this instance.
-            self.model = load_enhancer(None, self.device)
+            self.model = load_enhancer(self.run_dir, self.device)
 
     def run(self, request: dict[str, Any]) -> dict[str, Any]:
         started_at = time.perf_counter()
@@ -79,7 +84,7 @@ class EnhanceRuntime:
                 solver=request["solver"],
                 lambd=float(request["denoiseStrength"]),
                 tau=float(request["priorTemperature"]),
-                run_dir=None,
+                run_dir=self.run_dir,
             )
             enhanced = enhanced.detach().float().cpu().flatten()
             if enhanced.numel() == 0 or not self.torch.isfinite(enhanced).all().item():

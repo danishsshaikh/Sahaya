@@ -1,0 +1,9 @@
+services:
+  openmaic:
+    networks:
+      sahaya-llm: {}
+
+networks:
+  sahaya-llm:
+    external: true
+    name: sahaya-llm
