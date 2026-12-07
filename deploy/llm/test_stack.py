@@ -1,9 +1,19 @@
 import copy
+import io
 import json
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import subprocess
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 
-from stack import MODEL, proxy_config, replica_args, validate, validate_parent_allocations
+import acceptance
+from acceptance import RejectRedirects, gateway_request
+from stack import (
+    MODEL, classify_failure, print_status, probe_replicas, proxy_config, replica_args, validate,
+    validate_parent_allocations,
+)
 
 
 def device(number, kind="MIG"):
@@ -57,6 +67,86 @@ class StackValidation(unittest.TestCase):
                      "sahaya-vllm-1:8001", "/v1/models /v1/chat/completions", "nbsrv(qwen) lt 1"):
             self.assertIn(rule, cfg)
         self.assertNotIn("retry-on", cfg)
+
+    def test_keep_groups_does_not_change_rank_count(self):
+        launched = []
+
+        def run(*args, **kwargs):
+            launched.extend(args)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with patch("stack.subprocess.run"), redirect_stdout(io.StringIO()):
+            probe_replicas(run, ["podman"], self.config["image"], validate(self.config), self.config, [], True)
+        self.assertIn("keep-groups", launched)
+        self.assertIn("--nproc-per-node=4", launched)
+
+    def test_probe_failure_reports_metrics_and_action_without_raw_logs(self):
+        secret = "private-log-fixture"
+        output = "SAHAYA_GPU_REPORT " + json.dumps({
+            "rank": 0, "free_mib": 512, "total_mib": 15000, "driver_cuda": 13000,
+            "nccl": 23203, "torch": "2.13.0+cu130", "token": secret,
+        }) + "\n"
+        error = subprocess.CalledProcessError(
+            1, ["podman"], output=output, stderr=f"Rank 0 has insufficient free VRAM {secret}"
+        )
+        shared = io.StringIO()
+
+        def fail(*_args, **_kwargs):
+            raise error
+
+        with patch("stack.subprocess.run"), redirect_stdout(shared):
+            with self.assertRaisesRegex(ValueError, r"Replica 1.*\[vram\]") as caught:
+                probe_replicas(
+                    fail,
+                    ["podman"], self.config["image"], validate(self.config), self.config, [], False,
+                )
+        self.assertIn('"free_mib": 512', shared.getvalue())
+        self.assertNotIn(secret, shared.getvalue() + str(caught.exception))
+        self.assertEqual(classify_failure(output + "checkpoint architecture mismatch"), "architecture")
+
+    def test_status_omits_raw_container_state_and_logs(self):
+        secret = "private-logs-fixture"
+
+        def run(action, *_args, **_kwargs):
+            if action == "inspect":
+                state = {"Status": "exited", "ExitCode": 137, "OOMKilled": True, "Error": secret}
+                return subprocess.CompletedProcess([], 0, stdout="/sahaya-vllm-1 " + json.dumps(state), stderr="")
+            return subprocess.CompletedProcess([], 0, stdout=secret, stderr="")
+
+        report = io.StringIO()
+        with redirect_stdout(report):
+            print_status(run, ["fixture"])
+        self.assertEqual(json.loads(report.getvalue())["failure"], "vram")
+        self.assertNotIn(secret, report.getvalue())
+
+    def test_acceptance_request_never_forwards_auth_on_redirect(self):
+        class Opener:
+            @staticmethod
+            def open(request, timeout):
+                self.assertEqual(request.unredirected_hdrs["Authorization"], "Bearer synthetic-token")
+                self.assertNotIn("Authorization", request.headers)
+                self.assertEqual(timeout, 120)
+                handler = RejectRedirects()
+                self.assertIsNone(handler.redirect_request(
+                    request, None, 302, "", {}, "https://untrusted.example/v1"
+                ))
+
+        gateway_request(Opener(), "http://127.0.0.1:8000/v1", "synthetic-token", "/models")
+
+    def test_acceptance_http_error_keeps_upstream_message_private(self):
+        secret = "private-response-fixture"
+        error = HTTPError("https://gateway.example/v1/models", 401, secret, {}, None)
+        report = io.StringIO()
+        with (
+            patch("sys.argv", ["acceptance.py", "--token-file", "/tmp/token"]),
+            patch("acceptance.run_checks", side_effect=error),
+            redirect_stderr(report),
+            self.assertRaises(SystemExit) as exit_status,
+        ):
+            acceptance.main()
+        self.assertEqual(exit_status.exception.code, 1)
+        self.assertIn("Check that the gateway token and app credential match.", report.getvalue())
+        self.assertNotIn(secret, report.getvalue())
 
 
 if __name__ == "__main__":

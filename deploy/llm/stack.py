@@ -19,6 +19,7 @@ CLIENT_NETWORK = "sahaya-llm"
 BACKEND_NETWORK = "sahaya-llm-backend"
 GATEWAY = "sahaya-llm-gateway"
 REPLICA_LABEL = "org.sahaya.llm=replica"
+GATEWAY_LABEL = "org.sahaya.llm=gateway"
 UUID = re.compile(r"(?:MIG|GPU)-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
 
@@ -133,9 +134,120 @@ def replica_args(config, replica):
     ]
 
 
+# Reports intentionally contain fixed messages and structured runtime facts.
+# Startup logs can include site paths or request data and stay local.
+REMEDIES = {
+    "vram": "Check free MiB on each allocated slice. Adjust context or concurrency only after measuring model startup.",
+    "visibility": "Compare allocated UUIDs with nvidia-ctk cdi list and CUDA visibility. Check OCI access, CDI spec and MIG layout.",
+    "nccl": "Check the loaded NCCL library, CUDA driver and distinct MIG ranks. Run the probe with the same runtime and devices.",
+    "driver": "Check NVIDIA driver and CUDA userspace compatibility, including CUDA driver API 13+ for multi-rank MIG.",
+    "architecture": "Check the pinned FP8 snapshot and the installed vLLM version for pipeline-parallel registration.",
+    "weights": "Verify the pinned model snapshot and read access to every shard in the container.",
+    "timeout": "Check the local probe or startup logs for the stage that stalled, then verify GPU allocation and process limits.",
+    "unknown": "Review the container logs locally for the startup exception. Share only redacted excerpts.",
+}
+
+
+def classify_failure(output):
+    payload = output.lower()
+    for category, terms in (
+        ("vram", ("out of memory", "insufficient free vram", "free memory", "kv cache", "outofmemory")),
+        ("visibility", ("cuda enumerated", "cannot identify cuda device", "unresolvable cdi", "no cuda gpus", "invalid device ordinal")),
+        ("nccl", ("nccl error", "nccl warn", "nccl version", "nccl 2.31", "nccl backend", "nccl failure",
+                  "nccl library", "libnccl.so", "point-to-point transfer", "all-reduce returned")),
+        ("driver", ("cuda driver", "libcuda.so", "hopper fp8")),
+        ("architecture", ("pipeline-parallel", "checkpoint architecture", "fp8 quantization metadata")),
+        ("weights", ("safetensors", "pinned fp8 checkpoint")),
+    ):
+        if any(term in payload for term in terms):
+            return category
+    return "unknown"
+
+
+def probe_report(output):
+    for line in output.splitlines():
+        if not line.startswith("SAHAYA_GPU_REPORT "):
+            continue
+        try:
+            record = json.loads(line.removeprefix("SAHAYA_GPU_REPORT "))
+            info = {}
+            for key in ("rank", "free_mib", "total_mib", "driver_cuda", "nccl"):
+                value = record[key]
+                if type(value) is not int or not 0 <= value < 2**31:
+                    raise ValueError("invalid numeric field")
+                info[key] = value
+            for key in ("torch", "torch_cuda"):
+                value = record.get(key)
+                if isinstance(value, str) and re.fullmatch(r"\d[0-9.]{0,20}(?:\+cu[0-9]{1,5})?", value):
+                    info[key] = value
+        except (ValueError, KeyError, TypeError):
+            continue
+        print(json.dumps(info), flush=True)
+
+
+def allocation_args(devices, keep_groups):
+    options = [f"--device=nvidia.com/gpu={device}" for device in devices]
+    if keep_groups:
+        options += ["--group-add", "keep-groups"]
+    return options
+
+
+def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
+    for index, replica in enumerate(replicas, 1):
+        ranks = len(replica["devices"])
+        replica["gpu_args"] = allocation_args(replica["devices"], keep_groups)
+        probe = "sahaya-vllm-probe-" + secrets.token_hex(6)
+        print(json.dumps({"replica": index, "check": "cuda_nccl_pp", "ranks": ranks}), flush=True)
+        try:
+            result = run(
+                "run", "--rm", "--name", probe, "--pull=never", "--network=none",
+                "--shm-size=4g", *replica["gpu_args"], *weights, "-e", "NCCL_SOCKET_IFNAME=lo",
+                "--volume", f"{ROOT / 'gpu-probe.py'}:/gpu-probe.py:ro,z",
+                "--entrypoint", "python3", image,
+                "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={ranks}",
+                "/gpu-probe.py", ",".join(replica["devices"]), f"/weights/{SNAPSHOT}",
+                str(config["pipeline_parallel"]), str(config["max_context"]),
+                str(config["gpu_memory_utilization"]), timeout=150, capture_output=True,
+            )
+            probe_report(result.stdout)
+            print(json.dumps({"replica": index, "check": "cuda_nccl_pp", "result": "pass"}))
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            stdout = error.stdout or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode(errors="replace")
+            probe_report(stdout)
+            category = "timeout" if isinstance(error, subprocess.TimeoutExpired) else classify_failure(
+                stdout + (error.stderr or "")
+            )
+            raise ValueError(f"Replica {index} GPU preflight failed [{category}]. {REMEDIES[category]}") from None
+        finally:
+            subprocess.run([*engine, "rm", "-f", probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def print_status(run, ids):
+    for identifier in ids:
+        name, state = run("inspect", "--format", "{{.Name}} {{json .State}}", identifier,
+                          capture_output=True, timeout=10).stdout.strip().split(" ", 1)
+        name = name.lstrip("/")
+        if name != GATEWAY and not re.fullmatch(r"sahaya-vllm-[0-9]{1,2}", name):
+            continue
+        state = json.loads(state)
+        status = state.get("Status")
+        if status not in ("created", "configured", "running", "paused", "restarting", "exited", "dead", "stopped", "removing"):
+            status = "unknown"
+        report = {"container": name, "status": status}
+        if type(state.get("ExitCode")) is int:
+            report["exit_code"] = state["ExitCode"]
+        if name != GATEWAY and (status != "running" or state.get("OOMKilled")):
+            result = run("logs", "--tail", "80", identifier, capture_output=True, timeout=10)
+            code = "vram" if state.get("OOMKilled") else classify_failure(result.stdout + result.stderr)
+            report.update(failure=code, action=REMEDIES[code])
+        print(json.dumps(report))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["build", "validate", "preflight", "start", "stop", "config"])
+    parser.add_argument("action", choices=["build", "validate", "preflight", "start", "stop", "status", "config"])
     parser.add_argument("--config", type=Path, default=ROOT / "replicas.json")
     parser.add_argument("--engine", choices=["podman", "docker"], default="podman")
     parser.add_argument("--oci-runtime", help="Optional configured Podman OCI runtime")
@@ -167,8 +279,14 @@ def main():
             run("pull", HAPROXY)
             return
         if args.action == "stop":
-            remove(names("org.sahaya.llm=gateway"))
+            remove(names(GATEWAY_LABEL))
             remove(names(REPLICA_LABEL))
+            return
+        if args.action == "status":
+            ids = names(REPLICA_LABEL) + names(GATEWAY_LABEL)
+            if not ids:
+                print("No Sahaya LLM containers. Run the launcher start command first.")
+            print_status(run, ids)
             return
         config = json.loads(args.config.read_text())
         replicas = validate(config)
@@ -187,6 +305,10 @@ def main():
                 raise ValueError("The LLM launcher expects rootless Podman with cgroup v2")
             if args.keep_groups and host[2:] != ["crun"]:
                 raise ValueError("--keep-groups requires crun")
+        try:
+            run("image", "inspect", config["image"], capture_output=True)
+        except subprocess.CalledProcessError:
+            raise ValueError("The configured vLLM image is missing. Run stack.py build or load the pinned image before preflight.") from None
         cache = (args.config.parent / config["cache_dir"]).resolve()
         if not (cache / SNAPSHOT / "model.safetensors.index.json").is_file():
             raise ValueError("Download the pinned FP8 checkpoint to cache_dir before preflight")
@@ -199,14 +321,14 @@ def main():
         # Stop this stack before probing or changing allocations. Probes must see
         # the free memory available to the new replica, not a live worker.
         if args.action == "start" and args.replace_stopped:
-            for label in (REPLICA_LABEL, "org.sahaya.llm=gateway"):
+            for label in (REPLICA_LABEL, GATEWAY_LABEL):
                 if names(label, all_containers=False):
                     raise ValueError("Stop the running LLM stack first")
-            for label in ("org.sahaya.llm=gateway", REPLICA_LABEL):
+            for label in (GATEWAY_LABEL, REPLICA_LABEL):
                 ids = names(label)
                 if ids:
                     run("rm", *ids)
-        if names(REPLICA_LABEL) or names("org.sahaya.llm=gateway"):
+        if names(REPLICA_LABEL) or names(GATEWAY_LABEL):
             raise ValueError("Stop the existing LLM stack before running preflight or start")
         token = None
         if args.action == "start":
@@ -225,25 +347,7 @@ def main():
             for device in replica["devices"]:
                 if f"nvidia.com/gpu={device}" not in available:
                     raise ValueError(f"Allocated device {device} is missing from CDI")
-        for replica in replicas:
-            devices = [f"--device=nvidia.com/gpu={device}" for device in replica["devices"]]
-            if args.keep_groups:
-                devices += ["--group-add", "keep-groups"]
-            replica["gpu_args"] = devices
-            probe = "sahaya-vllm-probe-" + secrets.token_hex(6)
-            try:
-                run("run", "--rm", "--name", probe, "--pull=never", "--network=none",
-                    "--shm-size=4g", *devices, *weights, "-e", "NCCL_SOCKET_IFNAME=lo",
-                    "--volume", f"{ROOT / 'gpu-probe.py'}:/gpu-probe.py:ro,z",
-                    "--entrypoint", "python3", config["image"],
-                    "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={len(devices)}",
-                    "/gpu-probe.py", ",".join(replica["devices"]), f"/weights/{SNAPSHOT}",
-                    str(config["pipeline_parallel"]), str(config["max_context"]),
-                    str(config["gpu_memory_utilization"]), timeout=150)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                raise ValueError("GPU preflight failed. Check CUDA enumeration, loaded NCCL, free memory and PP support.") from None
-            finally:
-                subprocess.run([*engine, "rm", "-f", probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        probe_replicas(run, engine, config["image"], replicas, config, weights, args.keep_groups)
         if args.action == "preflight":
             return
 
@@ -275,14 +379,16 @@ def main():
                 "--entrypoint", "haproxy", HAPROXY, "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg")
             publish = f"{config['gateway_bind']}:{config['gateway_port']}:{config['gateway_port']}"
             run("run", "-d", "--pull=never", "--restart=unless-stopped",
-                "--name", GATEWAY, "--label", "org.sahaya.llm=gateway",
+                "--name", GATEWAY, "--label", GATEWAY_LABEL,
                 "--network", CLIENT_NETWORK, "--network", BACKEND_NETWORK, "-p", publish,
                 "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z", HAPROXY)
         except (subprocess.SubprocessError, OSError):
-            remove(names("org.sahaya.llm=gateway"))
+            remove(names(GATEWAY_LABEL))
             remove(names(REPLICA_LABEL))
             raise
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+    except subprocess.SubprocessError:
+        parser.exit(1, "LLM deployment failed during a container or NVIDIA command. Check the selected engine, CDI inventory and container logs locally.\n")
+    except (ValueError, KeyError, TypeError, OSError) as error:
         parser.exit(1, f"LLM deployment failed: {error}\n")
 
 

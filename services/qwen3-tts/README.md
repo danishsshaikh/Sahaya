@@ -17,22 +17,23 @@ directly on the same host.
 
 ## Start directly on a selected GPU
 
-From the deployed Sahaya repository root, run one persistent process. The paths below are examples;
-replace them with the reviewed checkout and environment prepared for that host:
+Use the source and model directories from the [deployment guide](../../docs/DEPLOYMENT.md#3-download-models).
+From the Sahaya repository root, activate your CUDA Python environment with the Qwen and service
+requirements installed. Set `CUDA_VISIBLE_DEVICES` to your assigned GPU or MIG UUID, then run one
+persistent process:
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 \
+CUDA_VISIBLE_DEVICES="$__LB__CUDA_VISIBLE_DEVICES:?Set your assigned GPU or MIG UUID}" \
 HF_HUB_OFFLINE=1 \
 TRANSFORMERS_OFFLINE=1 \
-PYTHONPATH=/home/danish/projects/qwen3-tts-poc/Qwen3-TTS-pr355 \
-QWEN3_TTS_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-Base \
+PYTHONPATH="$PWD/.models/sources/qwen3-tts" \
+QWEN3_TTS_MODEL="$PWD/.models/qwen3-tts" \
 QWEN3_TTS_SERVICE_HOST=127.0.0.1 \
 QWEN3_TTS_SERVICE_PORT=8771 \
-/home/danish/projects/qwen3-tts-poc/.venv/bin/python \
-  services/qwen3-tts/service.py
+python services/qwen3-tts/service.py
 ```
 
-Physical GPU 1 becomes logical `cuda:0` inside the process. Keep one worker: the
+The assigned device becomes logical `cuda:0` inside the process. Keep one worker: the
 loaded model, cached voice-clone prompts, and generation lock are process-local.
 
 Check readiness after startup:

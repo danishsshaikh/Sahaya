@@ -2,26 +2,58 @@
 """Low-volume Chat Completions checks against an authorized staging gateway."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 import json
 from pathlib import Path
+import re
 from time import monotonic
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from stack import MODEL
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
-    parser.add_argument("--token-file", type=Path, required=True)
-    parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=2)
-    args = parser.parse_args()
-    token = args.token_file.read_text().strip()
-    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+class CheckFailure(Exception):
+    """An operator-facing diagnostic with no upstream response content."""
+
+
+class RejectRedirects(HTTPRedirectHandler):
+    """Never send the gateway bearer token to a redirect destination."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def gateway_request(opener, base_url, token, path, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = Request(base_url.rstrip("/") + path, data, {"Content-Type": "application/json"})
+    request.add_unredirected_header("Authorization", "Bearer " + token)
+    return opener.open(request, timeout=120)
+
+
+def announce(check):
+    print(json.dumps({"check": check}), flush=True)
+
+
+def run_checks(args):
+    try:
+        address = urlsplit(args.base_url)
+        if (
+            address.scheme not in ("http", "https") or not address.hostname
+            or address.username or address.password or address.query or address.fragment
+            or not address.path.rstrip("/").endswith("/v1")
+        ):
+            raise ValueError()
+        token = args.token_file.read_text().strip()
+    except (ValueError, OSError):
+        raise CheckFailure("Provide an HTTP(S) gateway URL ending in /v1 and a readable token file.") from None
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{32,}", token):
+        raise CheckFailure("Use the same single-line bearer token from the gateway token file.")
+    opener = build_opener(RejectRedirects())
 
     def request(path, payload=None):
-        data = json.dumps(payload).encode() if payload is not None else None
-        return urlopen(Request(args.base_url.rstrip("/") + path, data, headers), timeout=120)
+        return gateway_request(opener, args.base_url, token, path, payload)
 
     def payload(text, **extra):
         return {"model": MODEL, "messages": [{"role": "user", "content": text}],
@@ -53,7 +85,7 @@ def main():
                 usage = chunk.get("usage") or usage
         ended = monotonic()
         if not finished or first_token is None or not usage or usage["completion_tokens"] <= 0:
-            raise RuntimeError("Stream lacked text, terminal SSE or completion usage")
+            raise CheckFailure("Stream lacked text, terminal SSE or completion usage")
         return {
             "ttft_s": round(first_token - started, 3),
             "total_s": round(ended - started, 3),
@@ -63,23 +95,28 @@ def main():
             ),
         }
 
+    announce("models")
     with request("/models") as response:
         if MODEL not in {entry["id"] for entry in json.load(response)["data"]}:
-            raise RuntimeError("Gateway did not advertise the pinned model")
+            raise CheckFailure("Gateway did not advertise the pinned model")
+    announce("non_streaming")
     reply = generate(payload("Say hello in one short sentence."))
     if not reply.get("content"):
-        raise RuntimeError("No non-streaming answer")
+        raise CheckFailure("No non-streaming answer")
     schema = {"type": "object", "properties": {"answer": {"type": "integer"}},
               "required": ["answer"], "additionalProperties": False}
+    announce("structured_json")
     reply = generate(payload("What is six times seven? Return JSON.", response_format={
         "type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": schema},
     }))
     if json.loads(reply["content"]) != {"answer": 42}:
-        raise RuntimeError("Unexpected structured response")
+        raise CheckFailure("Unexpected structured response")
+    announce("reasoning")
     reply = generate(payload("Think through what 11 times 13 is, then answer.",
                              max_tokens=1024, chat_template_kwargs={"enable_thinking": True}))
     if not (reply.get("reasoning") or reply.get("reasoning_content")) or not reply.get("content"):
-        raise RuntimeError("Reasoning and answer were not both present")
+        raise CheckFailure("Reasoning and answer were not both present")
+    announce("tool_call")
     function = {"name": "lookup", "description": "Look up a number", "parameters": schema}
     reply = generate(payload(
         "Call lookup with answer 42.",
@@ -89,10 +126,42 @@ def main():
     if not any(call["function"]["name"] == "lookup" and
                json.loads(call["function"]["arguments"]) == {"answer": 42}
                for call in reply.get("tool_calls", [])):
-        raise RuntimeError("Expected a valid tool call")
+        raise CheckFailure("Expected a valid tool call")
+    announce("serial_stream")
     print(json.dumps({"serial_stream": stream()}))
+    announce("concurrent_streams")
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         print(json.dumps({"concurrent_streams": list(pool.map(lambda _: stream(), range(args.concurrency)))}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
+    parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=2)
+    args = parser.parse_args()
+    try:
+        run_checks(args)
+    except HTTPError as error:
+        if 300 <= error.code < 400:
+            action = "Use the final HTTPS gateway address directly; redirects are rejected."
+        elif error.code in (401, 403):
+            action = "Check that the gateway token and app credential match."
+        elif error.code == 404:
+            action = "Check the gateway /v1 base URL and supported route."
+        elif error.code == 503:
+            action = "Check replica health and run stack.py status on the model host."
+        else:
+            action = "Check the reported inference phase and the replica logs locally."
+        parser.exit(1, f"Acceptance failed [HTTP {error.code}]. {action}\n")
+    except TimeoutError:
+        parser.exit(1, "Acceptance timed out. Check replica load, time to first token and configured concurrency.\n")
+    except URLError:
+        parser.exit(1, "Gateway connection failed. Check the address, TLS trust and private route.\n")
+    except CheckFailure as error:
+        parser.exit(1, f"Acceptance failed. {error}\n")
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        parser.exit(1, "Acceptance failed. The response for the reported phase was incomplete or invalid. Check replica logs locally.\n")
 
 
 if __name__ == "__main__":

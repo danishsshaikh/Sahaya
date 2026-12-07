@@ -15,14 +15,16 @@ RUN apt-get update && \
       build-essential \
       ca-certificates \
       libsndfile1 \
-      python3-dev && \
+      python3-dev \
+      sox && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=qwen-source / /opt/qwen3-tts
-RUN test -f /opt/qwen3-tts/pyproject.toml -o -f /opt/qwen3-tts/setup.py && \
-    python -m pip install --no-cache-dir -e /opt/qwen3-tts
-
 WORKDIR /srv/sahaya/qwen3-tts
+COPY services/qwen3-tts/requirements.txt ./
+RUN python -m pip install --no-cache-dir -r requirements.txt -e /opt/qwen3-tts && \
+    python -m pip check && \
+    python -c 'import fastapi, qwen_tts, torchaudio, uvicorn' && sox --version
 COPY services/qwen3-tts/service.py ./service.py
 
 EXPOSE 8771

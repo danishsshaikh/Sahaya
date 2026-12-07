@@ -386,9 +386,13 @@ backup_data() {
   local output=${1:-}
   [[ -n "$output" ]] || { printf 'backup requires an output archive path.\n' >&2; exit 2; }
   [[ -d "$DATA_DIR" ]] || { printf 'Data directory does not exist: %s\n' "$DATA_DIR" >&2; exit 1; }
-  if command -v podman >/dev/null 2>&1 && podman ps --filter 'name=sahaya-' --format '{{.Names}}' | grep -q .; then
-    printf 'Stop Sahaya before backup so application and PostgreSQL files are consistent.\n' >&2
-    exit 1
+  if command -v podman >/dev/null 2>&1; then
+    local running
+    running=$(podman ps --format '{{.Names}}')
+    if grep -Eq '^(sahaya-app|sahaya-ming3-tts|sahaya-postgres)$' <<<"$running"; then
+      printf 'Stop the app, Ming and PostgreSQL before backing up their data.\n' >&2
+      exit 1
+    fi
   fi
   output=$(mkdir -p "$(dirname "$output")" && cd "$(dirname "$output")" && pwd)/$(basename "$output")
   umask 077

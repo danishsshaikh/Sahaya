@@ -1,0 +1,9 @@
+# HTTP dependencies for the Sahaya wrapper. Reuse installed compatible versions
+# from the official package where possible.
+fastapi>=0.115.8,<1
+pydantic>=2.10.6,<3
+uvicorn>=0.34,<1
+
+# Match the CUDA base instead of letting the upstream torchaudio requirement upgrade torch.
+torch==2.6.0
+torchaudio==2.6.0

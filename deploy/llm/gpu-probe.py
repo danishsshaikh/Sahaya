@@ -56,20 +56,22 @@ def main():
     version = ctypes.c_int()
     if nccl.ncclGetVersion(ctypes.byref(version)):
         raise RuntimeError("Cannot query the loaded NCCL library")
-    if any(device.startswith("MIG-") for device in requested) and world > 1:
-        if cuda < 13000 or version.value < 23100 or os.getenv("NCCL_MNNVL_ENABLE") != "0":
-            raise RuntimeError("Multi-rank MIG requires driver CUDA 13+, loaded NCCL 2.31+, and NCCL_MNNVL_ENABLE=0")
     torch.cuda.set_device(rank)
     free, total = torch.cuda.mem_get_info(rank)
     gpu = torch.cuda.get_device_properties(rank)
-    print(json.dumps({
-        "rank": rank, "uuid": visible[rank], "device": gpu.name,
+    print("SAHAYA_GPU_REPORT " + json.dumps({
+        "rank": rank,
         "free_mib": free // 2**20, "total_mib": total // 2**20,
         "torch": torch.__version__, "torch_cuda": torch.version.cuda,
         "driver_cuda": cuda, "nccl": version.value,
     }), flush=True)
-    if gpu.major < 9 or free < total * float(utilization):
-        raise RuntimeError(f"Rank {rank} lacks Hopper FP8 support or sufficient free VRAM for the configured utilization")
+    if any(device.startswith("MIG-") for device in requested) and world > 1:
+        if cuda < 13000 or version.value < 23100 or os.getenv("NCCL_MNNVL_ENABLE") != "0":
+            raise RuntimeError("Multi-rank MIG requires driver CUDA 13+, loaded NCCL 2.31+, and NCCL_MNNVL_ENABLE=0")
+    if gpu.major < 9:
+        raise RuntimeError(f"Rank {rank} does not support Hopper FP8 kernels")
+    if free < total * float(utilization):
+        raise RuntimeError(f"Rank {rank} has insufficient free VRAM for the configured utilization")
 
     if world > 1:
         dist.init_process_group("nccl", timeout=timedelta(seconds=40))

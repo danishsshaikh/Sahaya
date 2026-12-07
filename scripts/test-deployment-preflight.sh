@@ -21,6 +21,8 @@ case "${1:-}" in
   compose) exit 1 ;;
   network) [[ ${2:-} != exists || ${SAHAYA_TEST_NETWORK_EXISTS:-${SAHAYA_TEST_EXISTING:-false}} == true ]] ;;
   container) [[ ${2:-} != exists || ${SAHAYA_TEST_EXISTING:-false} == true ]] ;;
+  ps) printf '%s\n' "${SAHAYA_TEST_RUNNING_NAMES:-}" ;;
+  unshare) shift; exec "$@" ;;
   *) exit 0 ;;
 esac
 EOF
@@ -328,3 +330,16 @@ grep -Fxq 'AddDevice=nvidia.com/gpu=2' "$unit"
 grep -Fxq 'Network=sahaya-llm' "$unit"
 if grep -q 'SecurityLabelDisable=true' "$unit"; then exit 1; fi
 printf '%s\n' 'Podman and Quadlet select the dedicated enhancement runtime and read-only checkpoint.'
+
+PATH="$TEST_DIR/bin:$PATH" SAHAYA_TEST_RUNNING_NAMES=sahaya-vllm-1 \
+  "$ROOT_DIR/deploy/podman/sahaya-podman" --env-file "$TEST_DIR/basic.env" \
+  backup "$TEST_DIR/backup.tgz" >/dev/null
+tar -tzf "$TEST_DIR/backup.tgz" >/dev/null
+if PATH="$TEST_DIR/bin:$PATH" SAHAYA_TEST_RUNNING_NAMES=sahaya-ming3-tts \
+  "$ROOT_DIR/deploy/podman/sahaya-podman" --env-file "$TEST_DIR/basic.env" \
+  backup "$TEST_DIR/unsafe-backup.tgz" 2>"$TEST_DIR/backup-error"; then
+  printf 'Expected backup to reject a running data writer.\n' >&2
+  exit 1
+fi
+grep -q 'Stop the app, Ming and PostgreSQL' "$TEST_DIR/backup-error"
+printf 'App backup permits the independent LLM stack and rejects running data writers.\n'
