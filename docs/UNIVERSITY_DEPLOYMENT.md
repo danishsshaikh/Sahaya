@@ -1,6 +1,6 @@
 # University administrator guide
 
-For current production deployment instructions, use the [deployment handover guide](DEPLOYMENT.md#8-health-checks-updates-and-troubleshooting).
+For the default installation, use the [deployment guide](DEPLOYMENT.md).
 
 This guide separates host administration from work a normal Sahaya deployment account can perform.
 It assumes a shared Linux/NVIDIA server and prefers rootless Podman.
@@ -26,13 +26,13 @@ nvidia-smi -L
 nvidia-ctk cdi list
 systemctl status nvidia-cdi-refresh.path
 podman info --format '{{.Host.CgroupsVersion}} {{.Host.OCIRuntime.Name}}'
-loginctl show-user <sahaya-user> -p Linger
+loginctl show-user "$(id -un)" -p Linger
 ```
 
 Do not restart drivers, regenerate MIG layouts, chmod device nodes, or change SELinux policy while
 other users have GPU workloads without following the institution's maintenance process.
 
-## B. Sahaya developer responsibilities
+## B. Sahaya deployment operator responsibilities
 
 1. Clone the repository and protect `.env` with mode `0600`.
 2. Select only allocated CDI device names.
@@ -54,9 +54,10 @@ Set `SAHAYA_DATA_DIR` to a dedicated account-owned filesystem, for example:
 └── cache/huggingface/       # model cache
 
 repository/.models/
-├── gemma/                   # authorized GGUF
+├── hf/                      # vLLM checkpoint cache
 ├── ming3-tts/               # Ming checkpoint
 ├── qwen3-tts/               # Qwen checkpoint
+├── resemble-enhance/       # Resemble Enhance checkpoint
 └── sources/                 # pinned upstream source checkouts
 ```
 
@@ -71,7 +72,7 @@ directories, images, build arguments, or browser-visible variables.
   generated narration artifacts, optional PostgreSQL, model files/caches, and engine logs.
 - **GPU memory:** loaded weights and temporary inference allocations. GPU memory is not permanent
   user-data storage and clears when processes exit/reset.
-- **NVIDIA hosted API:** receives prompts/content sent to configured Nemotron endpoints.
+- **External LLM providers:** receive prompts and content sent to their configured endpoints.
 - **Sarvam:** receives requested synthesis text and the authorized reference/remote clone information
   used by the existing cloned-voice path.
 - **Bodhan:** receives synthesis text, language, voice, and style for Indic-Speak.
@@ -83,11 +84,12 @@ Review institutional policy and each provider's current contract separately.
 
 ## Backup and restore
 
-For a filesystem-consistent backup, stop Sahaya first:
+For a filesystem-consistent backup, stop the app and its local services first. If you use Quadlet, stop the `sahaya-app.service`, `sahaya-ming.service`, and `sahaya-qwen.service` user units instead of running the launcher stop command below. Keep the backup on access-controlled storage.
 
 ```bash
 deploy/podman/sahaya-podman stop
-deploy/podman/sahaya-podman backup /secure/backups/sahaya-$(date +%F).tar.gz
+mkdir -m 700 -p "$HOME/sahaya-backups"
+deploy/podman/sahaya-podman backup "$HOME/sahaya-backups/sahaya-$(date +%F).tgz"
 ```
 
 Also export important browser-only classrooms from the browser. Include `.env` only in a separately
@@ -106,17 +108,107 @@ or a remote provider clone is a separate destructive action with different recov
 
 ## Updates and monitoring
 
+Before updating, back up server data and keep the previous images, site configuration, and commit.
+Fetch and check out the approved release, regenerate `.env`, then follow the build and startup steps
+for the services that changed. To roll back, restart the previous images with their matching site
+configuration. Restore data if its format changed.
+
+Monitor `podman stats`, `nvidia-smi`, container health, and disk usage. Share only sanitized
+diagnostics or redacted logs. If renderer startup fails at iptables, verify the container's
+namespace firewall support and keep egress lockdown enabled.
+
+## Advanced deployments
+
+### Separate service hosts
+
+Use private TLS proxies that restrict ingress to the app host. For a remote LLM gateway,
+set `gateway_bind` in its replica configuration to a private IPv4 address. On the app host,
+set `OPENAI_BASE_URL` to the proxy's `/v1` URL, supply the matching bearer token, and omit
+`SAHAYA_JOIN_LLM_NETWORK`. With Docker, also omit `docker-compose.llm.yml`.
+
+To deploy TTS and MP4 rendering on a dedicated service host, configure its GPU allocations,
+model files, and `SAHAYA_WITH_VIDEO=true`, then run:
+
 ```bash
-deploy/podman/sahaya-podman stop
-git fetch origin
-git checkout feat/voice-ui
-git pull --ff-only
-deploy/podman/sahaya-podman --mode <mode> preflight
-deploy/podman/sahaya-podman --mode <mode> build
-deploy/podman/sahaya-podman --mode <mode> start
+deploy/podman/sahaya-podman --mode tts models-build
+deploy/podman/sahaya-podman --mode tts models-start
 ```
 
-Before updating, back up server data and record the prior image/commit. Monitor `podman stats`,
-`nvidia-smi`, container health, disk usage, and logs without exposing transcript or reference-audio
-content. Application logs are the container engine's responsibility unless the institution configures
-another logging system; no log-retention guarantee is invented here.
+Start the app with `--mode basic` and set `MING3_TTS_BASE_URL`, `QWEN3_TTS_BASE_URL`, and
+`RENDER_SERVICE_URL` in its `.env.site`. Regenerate `.env` before building or starting.
+Use `SAHAYA_WITH_VIDEO=false` on the app host when the renderer is managed independently.
+For a separate renderer on the same host, set `SAHAYA_JOIN_RENDER_NETWORK=true` and keep the
+default renderer URL. On separate TTS hosts, mount shared voice storage at
+`$SAHAYA_DATA_DIR/app/voice-cloning` so both workers see `/app/data/voice-cloning`.
+Verify worker read access to references and Ming write access to its speaker embeddings.
+
+### GPU topology and runtime options
+
+- For multiple vLLM replicas, give each replica a unique port and separate GPU or MIG UUIDs.
+  Run preflight for the full allocation. Check per-rank memory at warm-up and under concurrent
+  inference. To verify failover, stop one backend during a staging stream and verify that a new
+  request reaches a healthy backend. [NVIDIA MIG requirements](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/deployment-considerations.html).
+- To select an OCI runtime, use `stack.py --oci-runtime` with the runtime name for preflight and
+  startup, and set `SAHAYA_PODMAN_RUNTIME` in `.env.site`. For supplementary GPU groups, use
+  crun with `--keep-groups` and set `PODMAN_KEEP_GROUPS=true` for the app and TTS services.
+- For screenshot-only rendering on a smaller host, set `RENDER_RESOURCE_PROFILE=low-memory`
+  and `RENDER_SERVICE_MEMORY_LIMIT=4g`.
+
+## Optional automatic startup with Quadlet
+
+Complete the default Podman deployment first. Use an active systemd user manager and arrange
+user lingering with your administrator for startup before login. Run these commands from the
+repository root during a maintenance window:
+
+```bash
+deploy/podman/sahaya-podman --mode tts stop
+podman rm sahaya-app sahaya-ming3-tts sahaya-qwen3-tts
+python3 deploy/llm/stack.py stop
+mkdir -p ~/.config/systemd/user/sahaya-app.service.d
+umask 077
+printf '%s\n' 'SAHAYA_WITH_VIDEO=true' > .env.renderer
+cat > ~/.config/systemd/user/sahaya-llm.service <<EOF_UNIT
+[Unit]
+Description=Sahaya model gateway and replicas
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=10min
+ExecStart="$(command -v python3)" "$PWD/deploy/llm/stack.py" start --replace-stopped
+ExecStop="$(command -v python3)" "$PWD/deploy/llm/stack.py" stop
+
+[Install]
+WantedBy=default.target
+EOF_UNIT
+cat > ~/.config/systemd/user/sahaya-render.service <<EOF_UNIT
+[Unit]
+Description=Sahaya MP4 renderer
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart="$PWD/deploy/podman/sahaya-podman" --env-file "$PWD/.env.renderer" --mode basic models-start
+ExecStop="$(command -v podman)" stop --ignore sahaya-render
+
+[Install]
+WantedBy=default.target
+EOF_UNIT
+printf '%s\n' '[Unit]' \
+  'Requires=sahaya-llm.service sahaya-render.service' \
+  'After=sahaya-llm.service sahaya-render.service' \
+  > ~/.config/systemd/user/sahaya-app.service.d/models.conf
+```
+
+In `.env.site`, set `SAHAYA_WITH_VIDEO=false` and `SAHAYA_JOIN_RENDER_NETWORK=true`.
+If the renderer uses a memory profile or a custom OCI runtime, copy those settings to
+`.env.renderer`. Apply any custom LLM launcher flags to `sahaya-llm.service`.
+
+```bash
+node scripts/prepare-deployment-env.mjs
+systemctl --user daemon-reload
+systemctl --user enable --now sahaya-llm.service sahaya-render.service
+deploy/podman/sahaya-podman --mode tts quadlet-install
+systemctl --user status sahaya-app.service
+loginctl show-user "$(id -un)" -p Linger
+```
