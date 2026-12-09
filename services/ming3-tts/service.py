@@ -199,7 +199,18 @@ def load_model() -> None:
         return
     try:
         # raw_text=True is used per request, so the optional FST normalizer is disabled.
+        from loguru import logger as upstream_logger
+
+        # The pinned upstream model logs the full text and speaker prompt during sampling.
+        upstream_logger.disable("modeling_bailingmm")
         model = MingTTS(MODEL_ID, device=DEVICE, text_normalization=False, cache_prompts=True)
+        if DEVICE == "cpu":
+            import torch
+
+            # Keep ONNX speaker extraction in float32. Only generation needs CPU
+            # autocast for the BF16 weights and float32 speaker embeddings.
+            generate = model.model.generate
+            model.model.generate = torch.autocast(device_type="cpu", dtype=torch.bfloat16)(generate)
         model_error = None
         log.info("Ming 3.0 TTS model loaded model=%s device=%s", MODEL_ID, DEVICE)
     except Exception as exc:  # pragma: no cover - depends on prepared GPU runtime
