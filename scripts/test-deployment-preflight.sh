@@ -127,6 +127,7 @@ launcher() {
 
 launcher basic basic start >/dev/null
 grep -q '^run .*--name sahaya-app .*--replace ' "$SAHAYA_TEST_TRACE"
+grep -Fq -- '--health-cmd wget -q -O /dev/null http://127.0.0.1:3000/api/health --health-interval 15s' "$SAHAYA_TEST_TRACE"
 touch "$TEST_DIR/data/app/existing-classroom"
 SAHAYA_TEST_EXISTING=true launcher basic basic start >/dev/null
 test -f "$TEST_DIR/data/app/existing-classroom"

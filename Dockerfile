@@ -146,10 +146,10 @@ RUN groupadd --gid 1001 nodejs && useradd --uid 1001 --gid 1001 --create-home ne
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=1001:1001 /app/.next/standalone ./
 COPY --from=builder --chown=1001:1001 /app/.next/static ./.next/static
-COPY services/resemble-enhance/worker.py ./services/resemble-enhance/worker.py
-RUN node --version && /opt/conda/bin/python -c \
-      'import torch, torchaudio; from resemble_enhance.enhancer.inference import load_enhancer'
+COPY --chmod=0644 services/resemble-enhance/worker.py ./services/resemble-enhance/worker.py
 USER 1001:1001
+RUN test -r services/resemble-enhance/worker.py && node --version && /opt/conda/bin/python -c \
+      'import torch, torchaudio; from resemble_enhance.enhancer.inference import load_enhancer'
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=10 \
   CMD wget -q -O /dev/null http://127.0.0.1:3000/api/health || exit 1
