@@ -119,6 +119,37 @@ namespace firewall support and keep egress lockdown enabled.
 
 ## Advanced deployments
 
+### Manual configuration
+
+Use `deploy/sahaya setup` for the single-host baseline. To configure services manually, start
+with `deploy/llm/replicas.example.json` and the [environment reference](../.env.example).
+In `deploy/llm/replicas.json`, use bare UUIDs for each replica's devices and put the same-host
+TTS and enhancement UUIDs in `reserved_devices`.
+
+In `.env.site`, set `PODMAN_MING_GPU_DEVICE`, `PODMAN_QWEN_GPU_DEVICE`, and
+`PODMAN_ENHANCE_GPU_DEVICE` to their CDI names. Docker uses bare UUIDs in
+`MING3_GPU_DEVICE`, `QWEN3_TTS_GPU_DEVICE`, and `ENHANCE_GPU_DEVICE`. For the local gateway,
+set `SAHAYA_LLM_MODE=gateway`, `SAHAYA_JOIN_LLM_NETWORK=true`, and
+`OPENAI_BASE_URL=http://sahaya-llm-gateway:8000/v1`. Set `OPENAI_API_KEY` from the private
+`deploy/llm/gateway-token` file, `OPENAI_MODELS=Qwen/Qwen3.8-27B-FP8`, and
+`DEFAULT_MODEL=openai:Qwen/Qwen3.8-27B-FP8`. Set `SAHAYA_WITH_VIDEO=true` and
+`SAHAYA_WITH_ENHANCEMENT=true` for the bundled renderer and enhancement worker.
+
+Keep the site file and credentials at mode 0600. Set `OPENMAIC_ALLOWED_EMAIL_DOMAIN`
+and a random `OPENMAIC_SESSION_SIGNING_SECRET`. Optional settings include
+`SAHAYA_DATA_DIR`, `OPENMAIC_BOOTSTRAP_ADMIN_EMAIL` (set before signup), and provider
+credentials. After editing `.env.site`, refresh the generated environment and validate
+the model allocation:
+
+```bash
+node scripts/prepare-deployment-env.mjs
+python3 deploy/llm/stack.py validate
+```
+
+For individually managed services, use `python3 deploy/llm/stack.py --help` and
+`deploy/podman/sahaya-podman --help`. Keep any `.env.local` overrides out of a standard
+deployment checkout.
+
 ### Separate service hosts
 
 Use private TLS proxies that restrict ingress to the app host. For a remote LLM gateway,

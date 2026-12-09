@@ -21,6 +21,7 @@ GATEWAY = "sahaya-llm-gateway"
 REPLICA_LABEL = "org.sahaya.llm=replica"
 GATEWAY_LABEL = "org.sahaya.llm=gateway"
 UUID = re.compile(r"(?:MIG|GPU)-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+TOKEN = re.compile(r"[A-Za-z0-9_.-]{32,}")
 
 
 def validate(config):
@@ -49,6 +50,8 @@ def validate(config):
     if not isinstance(reserved, list) or any(not isinstance(d, str) or not UUID.fullmatch(d) for d in reserved):
         raise ValueError("reserved_devices must contain GPU/MIG UUIDs assigned to other services")
     seen = {device.lower() for device in reserved}
+    if len(seen) != len(reserved):
+        raise ValueError("Duplicate device assignment in reserved_devices")
     ports = {config["gateway_port"]}
     for index, replica in enumerate(replicas, 1):
         port, devices = replica["port"], replica["devices"]
@@ -336,7 +339,7 @@ def main():
             if token_file.stat().st_mode & 0o077:
                 raise ValueError("The gateway token file must be private (chmod 600)")
             token = token_file.read_text().strip()
-            if not re.fullmatch(r"[A-Za-z0-9_.-]{32,}", token):
+            if not TOKEN.fullmatch(token):
                 raise ValueError("The token file must contain a strong, single-line bearer token")
         available = set(subprocess.run(["nvidia-ctk", "cdi", "list"], check=True, text=True,
                                        capture_output=True).stdout.split())

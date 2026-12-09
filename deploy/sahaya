@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Set up and operate a single-host Sahaya deployment."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+from llm import stack
+
+ROOT = Path(__file__).resolve().parents[1]
+SITE = ROOT / ".env.site"
+ENV = ROOT / ".env"
+REPLICAS = stack.ROOT / "replicas.json"
+TOKEN = stack.ROOT / "gateway-token"
+PREPARE_ENV = ROOT / "scripts/prepare-deployment-env.mjs"
+DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+TTS_DEVICES = (
+    ("Ming", "PODMAN_MING_GPU_DEVICE", "MING3_GPU_DEVICE"),
+    ("Qwen TTS", "PODMAN_QWEN_GPU_DEVICE", "QWEN3_TTS_GPU_DEVICE"),
+    ("Resemble Enhance", "PODMAN_ENHANCE_GPU_DEVICE", "ENHANCE_GPU_DEVICE"),
+)
+CDI_PREFIX = "nvidia.com/gpu="
+
+
+class SetupError(Exception):
+    pass
+
+
+def run(*command, check=True, **options):
+    return subprocess.run(command, cwd=ROOT, check=check, text=True, **options)
+
+
+def discover_devices():
+    try:
+        inventory = run("nvidia-smi", "-L", capture_output=True, timeout=15).stdout
+        cdi = run("nvidia-ctk", "cdi", "list", capture_output=True, timeout=15).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        raise SetupError("GPU discovery failed. Check nvidia-smi -L and nvidia-ctk cdi list on this host.") from None
+    descriptions = {}
+    for line in inventory.splitlines():
+        identity = stack.UUID.search(line)
+        if identity:
+            descriptions[identity[0].lower()] = line.split("(UUID:", 1)[0].strip()
+    devices = {}
+    for name in cdi:
+        identity = name.removeprefix(CDI_PREFIX)
+        if name.startswith(CDI_PREFIX) and identity.lower() in descriptions:
+            devices[identity.lower()] = identity
+    available = list(devices.values())
+    print("Select only devices allocated to Sahaya on this host.")
+    for index, identity in enumerate(available, 1):
+        print(f"  {index:2}. {descriptions[identity.lower()]}  {CDI_PREFIX}{identity}")
+    if len(available) < 7:
+        raise SetupError(f"Found {len(available)} GPU/MIG UUIDs with matching CDI names. Obtain seven explicit allocations and check the CDI inventory.")
+    return inventory, available
+
+
+def choose_devices(inventory, available, previous, ranks):
+    chosen = []
+    roles = [f"LLM rank {rank}" for rank in range(1, ranks + 1)] + [role for role, *_ in TTS_DEVICES]
+    indexed = {str(index): uuid for index, uuid in enumerate(available, 1)}
+    for index, role in enumerate(roles):
+        default = previous[index] if index < len(previous) else None
+        default_number = next((number for number, uuid in indexed.items() if uuid == default), None)
+        hint = f" [{default_number}]" if default_number else ""
+        while True:
+            answer = input(f"{role} device number{hint} (q to cancel): ").strip()
+            if answer.lower() == "q":
+                raise SetupError("Setup cancelled.")
+            uuid = indexed.get(answer or default_number)
+            if not uuid:
+                print("Enter a number from the device list.")
+                continue
+            if uuid in chosen:
+                print("That device is already assigned. Choose another device.")
+                continue
+            if index < ranks and chosen and uuid[:3] != chosen[0][:3]:
+                print("Use either whole GPUs or MIG instances for all LLM ranks.")
+                continue
+            try:
+                stack.validate_parent_allocations(inventory, [*chosen, uuid])
+            except ValueError as error:
+                print(f"{error}. Choose another device.")
+                continue
+            chosen.append(uuid)
+            break
+    return chosen[:ranks], chosen[ranks:]
+
+
+def email_domain(previous):
+    hint = f" [{previous}]" if previous and DOMAIN.fullmatch(previous) else ""
+    while True:
+        domain = input(f"Allowed signup email domain{hint} (e.g. example.edu): ").strip().lower()
+        if domain == "q":
+            raise SetupError("Setup cancelled.")
+        if not domain and hint:
+            domain = previous
+        if DOMAIN.fullmatch(domain):
+            return domain
+        print("Enter a domain such as example.edu, without an address, URL or @ prefix.")
+
+
+def parse_env(source):
+    return json.loads(run(
+        "node", "--input-type=module", "-e",
+        "import {readFileSync} from 'node:fs'; import {parseEnv} from 'node:util'; "
+        "console.log(JSON.stringify(parseEnv(readFileSync(0, 'utf8'))))",
+        input=source, capture_output=True,
+    ).stdout)
+
+
+def update_env(source, changes):
+    if not changes:
+        return source
+    lines = []
+    for line in source.splitlines(keepends=True):
+        assignment = re.match(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=", line)
+        if not assignment or assignment[1] not in changes:
+            lines.append(line)
+    original = "".join(lines)
+    return original + ("\n" if original and not original.endswith("\n") else "") + "".join(
+        f"{key}={value}\n" for key, value in changes.items()
+    )
+
+
+def read_config_file(path):
+    if path.is_symlink():
+        raise SetupError(f"Use a regular file for {path.relative_to(ROOT)} with the standard setup.")
+    if not path.exists():
+        return None
+    if not path.is_file() or (path != REPLICAS and path.stat().st_mode & 0o077):
+        raise SetupError(f"Use a regular file with mode 0600 for {path.relative_to(ROOT)}.")
+    return path.read_bytes().decode()
+
+
+def validate_setup(config, site, inventory, available, token, require_docker):
+    stack.validate(config)
+    if not DOMAIN.fullmatch(site.get("OPENMAIC_ALLOWED_EMAIL_DOMAIN", "").lower()):
+        raise SetupError("The signup domain is invalid. Run setup --reconfigure.")
+    if len(site.get("OPENMAIC_SESSION_SIGNING_SECRET", "")) < 32:
+        raise SetupError("The session secret is too short. Run setup --rotate-credentials.")
+    if site.get("OPENAI_API_KEY") != token:
+        raise SetupError("The gateway credentials differ. Run setup --rotate-credentials to replace both.")
+    if site.get("SAHAYA_LLM_MODE") != "gateway" or site.get("DEFAULT_MODEL") != f"openai:{stack.MODEL}" or site.get("OPENAI_MODELS") != stack.MODEL:
+        raise SetupError("The current model routing is outside the standard setup. See the administrator guide.")
+    if site.get("SAHAYA_JOIN_LLM_NETWORK") == "true" and site.get("OPENAI_BASE_URL") != f"http://{stack.GATEWAY}:{config['gateway_port']}/v1":
+        raise SetupError("The app endpoint does not match the configured local model gateway.")
+    service_devices = []
+    for role, podman_key, docker_key in TTS_DEVICES:
+        cdi = site.get(podman_key, "")
+        uuid = cdi.removeprefix(CDI_PREFIX)
+        if cdi == uuid or uuid not in available:
+            raise SetupError(f"{role} device configuration does not match CDI. Run setup --reconfigure to select devices.")
+        if (require_docker or docker_key in site) and site.get(docker_key) != uuid:
+            raise SetupError(f"{role} Docker device differs from its CDI device. Run setup --reconfigure.")
+        service_devices.append(uuid)
+    if len(set(service_devices)) != len(service_devices) or set(service_devices) != set(config.get("reserved_devices", [])):
+        raise SetupError("The service allocations differ from the reserved devices. Run setup --reconfigure.")
+    llm_devices = [device for replica in config["replicas"] for device in replica["devices"]]
+    allocated = llm_devices + service_devices
+    if any(device not in available for device in allocated):
+        raise SetupError("An assigned device is missing from the CUDA/CDI inventory. Run setup --reconfigure.")
+    stack.validate_parent_allocations(inventory, allocated)
+
+
+def publish_config(directory, outputs):
+    # Stage and validate everything before changing installed files. Retain the
+    # old files until all replacements succeed so an interrupted update can roll back.
+    changes = []
+    for path, content in outputs.items():
+        if path.exists() and path.read_bytes() == content:
+            continue
+        staged = directory / f"new-{path.name}"
+        backup = directory / f"old-{path.name}"
+        staged.write_bytes(content)
+        if path.exists():
+            shutil.copy2(path, backup)
+        changes.append((path, staged, backup))
+    applied = []
+    try:
+        for path, staged, backup in changes:
+            applied.append((path, staged, backup))
+            os.replace(staged, path)
+    except (OSError, KeyboardInterrupt):
+        for path, staged, backup in reversed(applied):
+            if staged.exists():
+                continue
+            if backup.exists():
+                os.replace(backup, path)
+            else:
+                path.unlink()
+        raise
+
+
+def setup(reconfigure, rotate):
+    with (ROOT / ".env.setup.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SetupError("Setup is already running in this checkout.") from None
+        setup_locked(reconfigure, rotate)
+
+
+def setup_locked(reconfigure, rotate):
+    site_text = read_config_file(SITE)
+    env_text = read_config_file(ENV)
+    replica_text = read_config_file(REPLICAS)
+    token_text = read_config_file(TOKEN)
+    if site_text is None and env_text is not None:
+        raise SetupError("Restore .env.site before setup can update an existing .env.")
+    site = parse_env(site_text) if site_text is not None else {}
+    config = json.loads(replica_text if replica_text is not None else (stack.ROOT / "replicas.example.json").read_text())
+    if config.get("token_file") != "./gateway-token":
+        raise SetupError("The existing token path uses manual configuration. See the administrator guide.")
+    configure = reconfigure or replica_text is None or site_text is None
+    token = token_text.strip() if token_text is not None else site.get("OPENAI_API_KEY")
+    if token is not None and not rotate:
+        if not stack.TOKEN.fullmatch(token):
+            raise SetupError("The gateway token is invalid. Run setup --rotate-credentials to replace it.")
+        if "OPENAI_API_KEY" in site and site["OPENAI_API_KEY"] != token:
+            raise SetupError("The gateway credentials differ. Run setup --rotate-credentials to replace both.")
+    else:
+        token = secrets.token_hex(32)
+    inventory, available = discover_devices()
+    edits = {}
+    if site_text is None:
+        edits.update(
+            SAHAYA_LLM_MODE="gateway", SAHAYA_JOIN_LLM_NETWORK="true",
+            OPENAI_BASE_URL=f"http://{stack.GATEWAY}:{config['gateway_port']}/v1",
+            OPENAI_MODELS=stack.MODEL, DEFAULT_MODEL=f"openai:{stack.MODEL}",
+            SAHAYA_WITH_VIDEO="true", SAHAYA_WITH_ENHANCEMENT="true",
+        )
+    if configure:
+        replicas = config["replicas"]
+        ranks = config["pipeline_parallel"] * config["tensor_parallel"]
+        if len(replicas) != 1 or ranks != 4:
+            raise SetupError("Custom LLM topologies require manual configuration. See the administrator guide.")
+        previous = list(replicas[0]["devices"])
+        if len(previous) == ranks:
+            previous.extend(site.get(podman_key, "").removeprefix(CDI_PREFIX) for _, podman_key, _ in TTS_DEVICES)
+        llm_devices, reserved = choose_devices(inventory, available, previous, ranks)
+        replicas[0]["devices"] = llm_devices
+        config["reserved_devices"] = reserved
+        edits["OPENMAIC_ALLOWED_EMAIL_DOMAIN"] = email_domain(site.get("OPENMAIC_ALLOWED_EMAIL_DOMAIN", ""))
+        for (_, podman_key, docker_key), uuid in zip(TTS_DEVICES, reserved):
+            edits[podman_key] = CDI_PREFIX + uuid
+            edits[docker_key] = uuid
+    if rotate or "OPENAI_API_KEY" not in site:
+        edits["OPENAI_API_KEY"] = token
+    if rotate or "OPENMAIC_SESSION_SIGNING_SECRET" not in site:
+        edits["OPENMAIC_SESSION_SIGNING_SECRET"] = secrets.token_hex(32)
+    updated = update_env(site_text or "", edits)
+    validate_setup(config, parse_env(updated), inventory, available, token, configure)
+
+    with tempfile.TemporaryDirectory(prefix=".env.setup-", dir=ROOT) as scratch:
+        directory = Path(scratch)
+        draft_site = directory / "site"
+        draft_env = directory / "environment"
+        draft_site.write_text(updated)
+        run("node", PREPARE_ENV, draft_site, draft_env, stdout=subprocess.DEVNULL)
+        generated = draft_env.read_bytes()
+        if env_text is not None:
+            if not env_text.startswith("# Generated by scripts/prepare-deployment-env.mjs\n"):
+                raise SetupError("An operator-managed .env exists. Back it up and see the administrator guide.")
+            if not (reconfigure or rotate) and ENV.read_bytes() != generated:
+                raise SetupError("Existing .env differs from .env.site. See the administrator guide to refresh it explicitly.")
+        replica_data = json.dumps(config, indent=2) + "\n" if configure else replica_text
+        publish_config(directory, {
+            TOKEN: (token_text if token_text is not None and not rotate else token + "\n").encode(),
+            REPLICAS: replica_data.encode(), SITE: updated.encode(), ENV: generated,
+        })
+    if (ROOT / ".env.local").exists():
+        print("Warning: .env.local can override Docker settings. Keep it outside the deployment checkout.", file=sys.stderr)
+    print("Configuration validated. For a new deployment, run deploy/sahaya download, then deploy/sahaya build.")
+
+
+def download():
+    (ROOT / ".models/hf").mkdir(parents=True, exist_ok=True)
+    downloads = (
+        (stack.MODEL, stack.REVISION, "--cache-dir", ".models/hf"),
+        ("inclusionAI/Ming-3.0-tts-0.5b", "ffd36ab5764c39c7e5565dfed66a3aeeced58ab9", "--local-dir", ".models/ming3-tts"),
+        ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "fd4b254389122332181a7c3db7f27e918eec64e3", "--local-dir", ".models/qwen3-tts"),
+        ("ResembleAI/resemble-enhance", "4e3510ce4a8391159f665903544c5150bee7b2cb", "--local-dir", ".models/resemble-enhance", "--include", "enhancer_stage2/**"),
+    )
+    for arguments in downloads:
+        model, revision, *options = arguments
+        run("hf", "download", model, "--revision", revision, *options)
+    # The application reads the checkpoint under a non-root container UID.
+    run("chmod", "-R", "a+rX", ".models/resemble-enhance/enhancer_stage2")
+    sources = ROOT / ".models/sources"
+    sources.mkdir(parents=True, exist_ok=True)
+    for repository, name, revision in (
+        ("inclusionAI/Ming-3.0-tts.git", "ming3-tts", "c88c023ea6ccc08fd1e7a1d289cb6246c21deff1"),
+        ("QwenLM/Qwen3-TTS.git", "qwen3-tts", "022e286b98fbec7e1e916cb940cdf532cd9f488e"),
+    ):
+        path = sources / name
+        if not path.exists():
+            run("git", "clone", f"https://github.com/{repository}", path)
+        if run("git", "-C", path, "status", "--porcelain", capture_output=True).stdout:
+            raise SetupError(f"The {name} source checkout has local changes. Use a clean checkout.")
+        run("git", "-C", path, "checkout", "--detach", revision)
+
+
+def operate(action, engine):
+    llm = (sys.executable, stack.ROOT / "stack.py", "--engine", engine)
+    if engine == "podman":
+        app = (ROOT / "deploy/podman/sahaya-podman", "--mode", "tts")
+    else:
+        app = (
+            "docker", "compose", "-f", "docker-compose.yml", "-f", "docker-compose.llm.yml",
+            "-f", "docker-compose.enhance.yml", "--profile", "gpu-ming", "--profile", "gpu-qwen",
+            "--profile", "video-export",
+        )
+    if action == "build":
+        run(*llm, "build")
+        run(*app, "build")
+    elif action == "start":
+        # The gateway launcher runs its GPU preflight before starting replicas.
+        run(*llm, "start", "--replace-stopped")
+        run(*app, *(("start",) if engine == "podman" else ("up", "--wait", "--no-build")))
+    elif action == "status" or action == "stop":
+        app_action = "ps" if engine == "docker" and action == "status" else action
+        first = run(*app, app_action, check=False)
+        second = run(*llm, action, check=False)
+        return first.returncode or second.returncode
+    elif action == "verify":
+        curl = ("curl", "-fsS", "--max-time", "5")
+        run(*curl, "http://127.0.0.1:3000/api/health")
+        run(*curl, "http://127.0.0.1:8000/health")
+        if engine == "podman":
+            for service in ("sahaya-ming3-tts", "sahaya-qwen3-tts", "sahaya-render"):
+                run("podman", "healthcheck", "run", service)
+            worker = ("podman", "exec", "sahaya-app")
+        else:
+            worker = (*app, "exec", "-T", "openmaic")
+        run(*worker, "/opt/conda/bin/python", "services/resemble-enhance/worker.py", "--device", "cuda", "--health")
+        run(sys.executable, stack.ROOT / "acceptance.py", "--token-file", TOKEN, "--concurrency", "2")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["setup", "download", "build", "start", "status", "verify", "stop"])
+    parser.add_argument("--engine", choices=["podman", "docker"], default="podman", help="Container engine for service commands")
+    parser.add_argument("--reconfigure", action="store_true", help="Select devices and email domain again, preserving credentials")
+    parser.add_argument("--rotate-credentials", action="store_true", help="Replace the gateway token and session signing secret")
+    args = parser.parse_args()
+    if args.action != "setup" and (args.reconfigure or args.rotate_credentials):
+        parser.error("--reconfigure and --rotate-credentials apply to setup")
+    try:
+        if args.action == "setup":
+            os.umask(0o077)
+            setup(args.reconfigure, args.rotate_credentials)
+        elif args.action == "download":
+            os.umask(0o077)
+            download()
+        else:
+            if args.action in ("build", "start", "verify") and not ENV.is_file():
+                raise SetupError("Run deploy/sahaya setup first.")
+            return operate(args.action, args.engine)
+    except (EOFError, KeyboardInterrupt):
+        parser.exit(1, "\nCancelled.\n")
+    except SetupError as error:
+        parser.exit(1, f"{error}\n")
+    except FileNotFoundError as error:
+        parser.exit(1, f"Required file or command unavailable: {error.filename}\n")
+    except subprocess.CalledProcessError as error:
+        parser.exit(1, f"{args.action.capitalize()} failed ({Path(error.cmd[0]).name}, exit {error.returncode}). Review the output above.\n")
+    except (OSError, KeyError, TypeError, ValueError):
+        parser.exit(1, f"{args.action.capitalize()} failed. Check the local configuration and file permissions.\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

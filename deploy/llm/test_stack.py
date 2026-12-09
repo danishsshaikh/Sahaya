@@ -53,6 +53,9 @@ class StackValidation(unittest.TestCase):
         self.config["reserved_devices"] = [device(0)]
         with self.assertRaisesRegex(ValueError, "Overlapping"):
             validate(self.config)
+        self.config["reserved_devices"] = [device(9), device(9)]
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            validate(self.config)
 
     def test_parent_and_slice_overlap(self):
         parent = device(1, "GPU")
