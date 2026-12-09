@@ -340,6 +340,8 @@ esac
 [[ $(env_value SAHAYA_LOCAL_MING true) == true ]] || needs_ming=false
 [[ $(env_value SAHAYA_LOCAL_QWEN true) == true ]] || needs_qwen=false
 needs_enhance_gpu=$needs_enhance
+needs_ming_gpu=$needs_ming
+[[ $(env_value MING3_TTS_DEVICE cuda:0) != cpu ]] || needs_ming_gpu=false
 [[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) != cpu ]] || needs_enhance_gpu=false
 
 if [[ "$needs_ming" == true ]]; then
@@ -367,7 +369,7 @@ if [[ "$needs_gemma" == true ]]; then
   fi
 fi
 
-if [[ "$needs_gemma" == true || "$needs_ming" == true || "$needs_qwen" == true || "$needs_enhance_gpu" == true ]]; then
+if [[ "$needs_gemma" == true || "$needs_ming_gpu" == true || "$needs_qwen" == true || "$needs_enhance_gpu" == true ]]; then
   if [[ "$RUNTIME" == podman ]]; then
     if ! command -v nvidia-ctk >/dev/null 2>&1; then
       fail 'nvidia-ctk is required to verify Podman CDI devices; ask university IT to install NVIDIA Container Toolkit'
@@ -380,7 +382,7 @@ if [[ "$needs_gemma" == true || "$needs_ming" == true || "$needs_qwen" == true |
       fi
       for pair in \
         "Gemma:PODMAN_GEMMA_GPU_DEVICE:$needs_gemma" \
-        "Ming:PODMAN_MING_GPU_DEVICE:$needs_ming" \
+        "Ming:PODMAN_MING_GPU_DEVICE:$needs_ming_gpu" \
         "Qwen:PODMAN_QWEN_GPU_DEVICE:$needs_qwen" \
         "Enhancement:PODMAN_ENHANCE_GPU_DEVICE:$needs_enhance_gpu"; do
         IFS=: read -r label key required <<<"$pair"
@@ -402,7 +404,7 @@ if [[ "$needs_gemma" == true || "$needs_ming" == true || "$needs_qwen" == true |
   elif [[ "$RUNTIME" == docker ]]; then
     for pair in \
       "Gemma:GEMMA_GPU_DEVICE:$needs_gemma" \
-      "Ming:MING3_GPU_DEVICE:$needs_ming" \
+      "Ming:MING3_GPU_DEVICE:$needs_ming_gpu" \
       "Qwen:QWEN3_TTS_GPU_DEVICE:$needs_qwen" \
       "Enhancement:ENHANCE_GPU_DEVICE:$needs_enhance_gpu"; do
       IFS=: read -r label key required <<<"$pair"

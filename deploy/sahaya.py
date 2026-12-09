@@ -179,27 +179,36 @@ def configure_allocations(config, site, devices, instance, engine):
     for index, (role, podman, docker) in enumerate(TTS_DEVICES):
         local = ("SAHAYA_LOCAL_MING", "SAHAYA_LOCAL_QWEN", "SAHAYA_WITH_ENHANCEMENT")[index]
         url_key = ("MING3_TTS_BASE_URL", "QWEN3_TTS_BASE_URL", None)[index]
-        allow_cpu = index == 2
+        allow_cpu = index in (0, 2)
+        device_key = "MING3_TTS_DEVICE" if index == 0 else "RESEMBLE_ENHANCE_DEVICE"
         default = "g"
         if site.get(local) == "false":
             default = "r" if url_key and site.get(url_key) else "s"
-        elif allow_cpu and site.get("RESEMBLE_ENHANCE_DEVICE") == "cpu":
+        elif allow_cpu and site.get(device_key) == "cpu":
             default = "c"
-        choice = input(f"{role}: [g]pu, [s]kip" + (", [r]emote" if url_key else ", [c]pu") +
-                       f" [{default}]: ").strip().lower() or default
-        if choice not in (("g", "s", "c") if allow_cpu else ("g", "s", "r")):
+        choices = {"g": "[g]pu", "s": "[s]kip"}
+        if url_key:
+            choices["r"] = "[r]emote"
+        if allow_cpu:
+            choices["c"] = "[c]pu"
+        choice = input(f"{role}: " + ", ".join(choices.values()) + f" [{default}]: ").strip().lower() or default
+        if choice not in choices:
             raise SetupError(f"Invalid {role} deployment option.")
         edits[local] = "true" if choice in ("g", "c") else "false"
         edits[podman] = edits[docker] = ""
         if url_key:
             edits[url_key] = endpoint(f"{role} private URL", site.get(url_key, "")) if choice == "r" else ""
         if allow_cpu:
-            edits["RESEMBLE_ENHANCE_DEVICE"] = "cpu" if choice == "c" else "cuda"
+            edits[device_key] = "cpu" if choice == "c" else "cuda:0" if index == 0 else "cuda"
         if choice != "g":
             continue
         device = choose_device(devices, role, site.get(docker), assigned)
         if index < 2 and device.capability and float(device.capability) < 8:
-            raise SetupError(f"{role}'s pinned local BF16 runtime requires Ampere-class or newer. Choose a remote endpoint or omit this worker in staging.")
+            if index != 1 or float(device.capability) < 7.5 or instance == "sahaya":
+                raise SetupError(f"{role}'s local BF16 runtime requires Ampere-class or newer. Choose CPU where offered or a remote endpoint.")
+            if site.get("QWEN3_TTS_DTYPE") != "float16" and not confirm("Use explicit FP16 for Qwen TTS in this isolated Turing deployment?"):
+                raise SetupError("Qwen TTS FP16 staging declined.")
+            edits["QWEN3_TTS_DTYPE"] = "float16"
         edits[podman], edits[docker] = device.aliases[0], device.uuid
         services[role] = device.uuid
         assigned[device.uuid] = device
@@ -236,7 +245,8 @@ def configure_allocations(config, site, devices, instance, engine):
         value = services.get(role)
         if not value:
             value = ("remote" if edits.get(("MING3_TTS_BASE_URL", "QWEN3_TTS_BASE_URL", "")[index])
-                     else "CPU" if index == 2 and edits["RESEMBLE_ENHANCE_DEVICE"] == "cpu" else "skipped")
+                     else "CPU" if (index == 0 and edits.get("MING3_TTS_DEVICE") == "cpu") or
+                     (index == 2 and edits.get("RESEMBLE_ENHANCE_DEVICE") == "cpu") else "skipped")
         print(f"  {role}: {value}")
     print("GPU capacity estimates do not guarantee model or concurrent workload fit.")
     return edits
@@ -424,6 +434,7 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     if engine == "docker" and (runtime or keep_groups):
         raise SetupError("Custom Podman runtime/group options require --engine podman.")
     engine_runtime = installer.check_engine(engine, runtime)
+    installer.prepare_container_network(engine)
     if keep_groups and engine_runtime != "crun":
         raise SetupError("Supplementary groups require crun. Select a compatible runtime or ask the administrator for direct device access.")
     config = json.loads(replica_text if replica_text is not None else (stack.ROOT / "replicas.example.json").read_text())
@@ -552,6 +563,8 @@ def commands(site, engine):
             app += ["-f", "docker-compose.enhance.yml"]
             if site.get("RESEMBLE_ENHANCE_DEVICE") == "cpu":
                 app += ["-f", "docker-compose.enhance-cpu.yml"]
+        if site.get("MING3_TTS_DEVICE") == "cpu" and site.get("SAHAYA_LOCAL_MING", "true") == "true":
+            app += ["-f", "docker-compose.ming-cpu.yml"]
         for key, profile in (("SAHAYA_LOCAL_MING", "gpu-ming"), ("SAHAYA_LOCAL_QWEN", "gpu-qwen"), ("SAHAYA_WITH_VIDEO", "video-export")):
             if site.get(key, "true") == "true":
                 app += ["--profile", profile]
@@ -675,6 +688,7 @@ def main():
             return 0
         instance, app, _ = commands(site, engine)
         installer.check_engine(engine, site.get("SAHAYA_PODMAN_RUNTIME", ""))
+        installer.prepare_container_network(engine)
         if args.action in ("install", "build", "start"):
             if config.get("managed_llm", True) or config.get("reserved_devices"):
                 devices = inventory.discover()

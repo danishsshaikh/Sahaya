@@ -103,6 +103,27 @@ def check_disk(directory, required):
         raise SetupError(f"Insufficient checkpoint disk space: need {required / 2**30:.1f} GiB, have {free / 2**30:.1f} GiB. Check the deployment quota.")
 
 
+def checkpoint_fingerprint(path, metadata):
+    if not path.is_file():
+        return None
+    stats = path.stat()
+    if stats.st_size != metadata.size:
+        return None
+    if metadata.lfs and metadata.lfs.sha256:
+        digest = hashlib.sha256()
+        expected = metadata.lfs.sha256
+    else:
+        expected = getattr(metadata, "blob_id", None)
+        if not expected:
+            return [stats.st_size, stats.st_mtime_ns]
+        digest = hashlib.sha1()
+        digest.update(f"blob {stats.st_size}\0".encode())
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return [stats.st_size, stats.st_mtime_ns] if digest.hexdigest() == expected else None
+
+
 def fetch_checkpoint(model, token):
     from huggingface_hub import HfApi, snapshot_download
     if verified(model):
@@ -115,29 +136,29 @@ def fetch_checkpoint(model, token):
              if not model.pattern or fnmatch(item.rfilename, model.pattern)}
     if not set(model.required) <= files.keys():
         raise SetupError(f"The pinned manifest for {model.repo} is missing required files.")
-    options = dict(repo_id=model.repo, revision=model.revision, token=token,
-                   allow_patterns=model.pattern, max_workers=4)
-    options["cache_dir" if model.target == "hf" else "local_dir"] = model.location
-    plan = snapshot_download(**options, dry_run=True)
-    check_disk(model.location, sum(file.file_size for file in plan if file.will_download))
-    print(f"Provisioning pinned checkpoint {model.repo}.", flush=True)
-    snapshot_download(**options)
     verified_files = {}
+    missing = {}
     for name, metadata in files.items():
         if PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts:
             raise SetupError("The pinned manifest contains an invalid file path.")
-        file = model.snapshot / name
-        if not file.is_file() or file.stat().st_size != metadata.size:
-            raise SetupError(f"Checkpoint {model.repo} is incomplete. Rerun download.")
-        if metadata.lfs and metadata.lfs.sha256:
-            digest = hashlib.sha256()
-            with file.open("rb") as stream:
-                for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-                    digest.update(block)
-            if digest.hexdigest() != metadata.lfs.sha256:
-                raise SetupError(f"Checkpoint {model.repo} failed SHA-256 verification. Remove the affected cache entry before retrying.")
-        stats = file.stat()
-        verified_files[name] = [stats.st_size, stats.st_mtime_ns]
+        fingerprint = checkpoint_fingerprint(model.snapshot / name, metadata)
+        if fingerprint:
+            verified_files[name] = fingerprint
+        else:
+            missing[name] = metadata
+    if missing:
+        options = dict(repo_id=model.repo, revision=model.revision, token=token,
+                       allow_patterns=list(missing), max_workers=4)
+        options["cache_dir" if model.target == "hf" else "local_dir"] = model.location
+        plan = snapshot_download(**options, dry_run=True)
+        check_disk(model.location, sum(file.file_size for file in plan if file.will_download))
+        print(f"Provisioning {len(missing)} missing files for {model.repo}.", flush=True)
+        snapshot_download(**options)
+        for name, metadata in missing.items():
+            fingerprint = checkpoint_fingerprint(model.snapshot / name, metadata)
+            if not fingerprint:
+                raise SetupError(f"Checkpoint {model.repo} has a missing or invalid file: {name}. Verify its cache before retrying.")
+            verified_files[name] = fingerprint
     scratch = model.marker.with_suffix(".tmp")
     scratch.write_text(json.dumps(verified_files))
     scratch.replace(model.marker)
@@ -157,6 +178,18 @@ def fetch_source(model):
         run("git", "-C", path, "checkout", "--detach", revision)
     if not source_ready(model):
         raise SetupError(f"Cannot verify the pinned {model.target} source revision.")
+
+
+def make_checkpoint_readable(directory):
+    for path in [directory, *directory.rglob("*")]:
+        metadata = path.stat()
+        mode = metadata.st_mode & 0o777
+        required = 0o555 if path.is_dir() else 0o444
+        if mode & required == required:
+            continue
+        if path.is_symlink() or (path.is_file() and metadata.st_nlink > 1):
+            raise SetupError(f"{path.name} is shared and must already be readable by the container user.")
+        path.chmod(mode | required)
 
 
 def provision(names):
@@ -188,7 +221,7 @@ def provision(names):
             raise SetupError(f"Could not write {model.repo} checkpoint data (OS error {error.errno}). Check free disk, quota and permissions; then rerun.") from None
         fetch_source(model)
         if name == "enhance":
-            run("chmod", "-R", "a+rX", model.location / "enhancer_stage2")
+            make_checkpoint_readable(model.location / "enhancer_stage2")
 
 
 if __name__ == "__main__":

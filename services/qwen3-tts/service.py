@@ -279,19 +279,28 @@ def load_model() -> None:
         log.error("Qwen3-TTS import failed", exc_info=QWEN_IMPORT_ERROR)
         return
     try:
+        dtype_name = os.getenv("QWEN3_TTS_DTYPE", "bfloat16")
+        dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}[dtype_name]
+        limit = os.getenv("QWEN3_TTS_GPU_MEMORY_FRACTION")
+        if limit:
+            fraction = float(limit)
+            if not 0 < fraction <= 1:
+                raise ValueError("Qwen TTS GPU allocator fraction must be in (0, 1]")
+            torch.cuda.set_per_process_memory_fraction(fraction, 0)
         model = Qwen3TTSModel.from_pretrained(
             MODEL_ID,
             device_map="cuda:0",
-            dtype=torch.bfloat16,
+            dtype=dtype,
             attn_implementation=ATTENTION_IMPLEMENTATION,
             local_files_only=True,
         )
         model_error = None
         log.info(
-            "Qwen3-TTS model loaded model=%s device=cuda:0 attention=%s "
+            "Qwen3-TTS model loaded model=%s device=cuda:0 attention=%s dtype=%s "
             "queueWaitSeconds=%.1f requestDeadlineSeconds=%.1f maxNewTokens=%d",
             MODEL_ID,
             ATTENTION_IMPLEMENTATION,
+            dtype_name,
             QUEUE_WAIT_SECONDS,
             SYNTHESIS_REQUEST_DEADLINE_SECONDS,
             MAX_NEW_TOKENS,

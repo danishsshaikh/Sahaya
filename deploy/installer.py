@@ -151,6 +151,38 @@ def check_engine(engine, runtime=""):
     return ""
 
 
+def prepare_container_network(engine):
+    if engine != "podman":
+        return
+    managed = TOOLS / "nft" / "usr" / "sbin" / "nft"
+    if output(managed, "--version"):
+        os.environ["PATH"] = str(managed.parent) + os.pathsep + os.environ.get("PATH", "")
+        return
+    if output("nft", "--version"):
+        return
+    backend = output("podman", "info", "--format", "{{.Host.NetworkBackendInfo.Version}}")
+    match = re.search(r"netavark\s+(\d+)\.", backend)
+    if not match or int(match[1]) < 2:
+        return
+    if not shutil.which("apt-get") or not shutil.which("dpkg-deb"):
+        raise SetupError("Netavark needs a working nft executable. Ask the host administrator to install nftables.")
+    if not confirm("Netavark cannot find nft. Extract the distribution package into this checkout without sudo?"):
+        raise SetupError("Private nftables installation declined.")
+    destination = managed.parents[2]
+    destination.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".package-", dir=destination) as tmp:
+        result = subprocess.run(
+            ["apt-get", "download", "nftables"], cwd=tmp, check=False, timeout=120,
+        )
+        packages = list(Path(tmp).glob("nftables_*.deb"))
+        if result.returncode or len(packages) != 1:
+            raise SetupError("Could not download nftables from the host's configured apt repository.")
+        run("dpkg-deb", "-x", packages[0], destination)
+    if not output(managed, "--version"):
+        raise SetupError("The private nft executable cannot run. Ask the administrator to install nftables and its system dependencies.")
+    os.environ["PATH"] = str(managed.parent) + os.pathsep + os.environ.get("PATH", "")
+
+
 def host_resources():
     free = shutil.disk_usage(ROOT).free // 2**30
     memory = "unknown"

@@ -1,0 +1,7 @@
+# Apply after docker-compose.yml when starting Ming on CPU.
+services:
+  ming3-tts:
+    deploy:
+      resources:
+        reservations:
+          devices: !reset []

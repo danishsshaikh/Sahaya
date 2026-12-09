@@ -168,7 +168,7 @@ services:
       - MING3_TTS_REFERENCE_ROOT=/app/data/voice-cloning
       - MING3_TTS_EMBEDDING_ROOT=/app/data/voice-cloning/.ming3-speaker-embeddings
       - MING3_TTS_CONDITIONING_MODE=${MING3_TTS_CONDITIONING_MODE:-acoustic-reference}
-      - MING3_TTS_DEVICE=cuda:0
+      - MING3_TTS_DEVICE=${MING3_TTS_DEVICE:-cuda:0}
     expose:
       - '8773'
     volumes:
@@ -219,6 +219,8 @@ services:
       - QWEN3_TTS_SERVICE_HOST=0.0.0.0
       - QWEN3_TTS_SERVICE_PORT=8771
       - QWEN3_TTS_MODEL=/models/qwen3-tts
+      - QWEN3_TTS_DTYPE=${QWEN3_TTS_DTYPE:-bfloat16}
+      - QWEN3_TTS_GPU_MEMORY_FRACTION=${QWEN3_TTS_GPU_MEMORY_FRACTION:-}
       - QWEN3_TTS_ATTENTION_IMPLEMENTATION=${QWEN3_TTS_ATTENTION_IMPLEMENTATION:-eager}
       - QWEN3_TTS_QUEUE_WAIT_SECONDS=${QWEN3_TTS_QUEUE_WAIT_SECONDS:-30}
       - QWEN3_TTS_MAX_PENDING=${QWEN3_TTS_MAX_PENDING:-64}

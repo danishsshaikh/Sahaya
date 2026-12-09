@@ -107,7 +107,7 @@ gpu_check() {
   fi
   local checks=()
   if needs_gemma; then checks+=("Gemma:$(env_value PODMAN_GEMMA_GPU_DEVICE)"); fi
-  if needs_ming; then checks+=("Ming:$(env_value PODMAN_MING_GPU_DEVICE)"); fi
+  if needs_ming && [[ $(env_value MING3_TTS_DEVICE cuda:0) != cpu ]]; then checks+=("Ming:$(env_value PODMAN_MING_GPU_DEVICE)"); fi
   if needs_qwen; then checks+=("Qwen:$(env_value PODMAN_QWEN_GPU_DEVICE)"); fi
   for label_device in "${checks[@]}"; do
     label=${label_device%%:*}
@@ -202,10 +202,17 @@ gpu_args() {
 }
 
 run_ming() {
-  local model device
+  local model device placement
+  placement=$(env_value MING3_TTS_DEVICE cuda:0)
   model=$(resolve_path "$(env_value MING3_TTS_MODEL_DIR "$ROOT_DIR/.models/ming3-tts")")
   device=$(env_value PODMAN_MING_GPU_DEVICE)
-  gpu_args "$device"
+  GPU_ARGS=()
+  local cpu_env=()
+  if [[ "$placement" == cpu ]]; then
+    cpu_env=(--env "OMP_NUM_THREADS=$(env_value SAHAYA_VOICE_CPU_THREADS 6)")
+  else
+    gpu_args "$device"
+  fi
   podman_with_runtime run --detach --pull=never --name "$INSTANCE-ming3-tts" --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias ming3-tts \
     "${GPU_ARGS[@]}" --shm-size 2g \
@@ -216,7 +223,7 @@ run_ming() {
     --env MING3_TTS_REFERENCE_ROOT=/app/data/voice-cloning \
     --env MING3_TTS_EMBEDDING_ROOT=/app/data/voice-cloning/.ming3-speaker-embeddings \
     --env "MING3_TTS_CONDITIONING_MODE=$(env_value MING3_TTS_CONDITIONING_MODE acoustic-reference)" \
-    --env MING3_TTS_DEVICE=cuda:0 \
+    --env "MING3_TTS_DEVICE=$placement" "${cpu_env[@]}" \
     --volume "$model:/models/ming3-tts:ro" \
     --volume "$DATA_DIR/app:/app/data:z" \
     --volume "$DATA_DIR/cache/huggingface:/cache/huggingface:z" \
@@ -236,6 +243,8 @@ run_qwen() {
     --env HF_HOME=/cache/huggingface --env HF_HUB_OFFLINE=1 --env TRANSFORMERS_OFFLINE=1 \
     --env QWEN3_TTS_SERVICE_HOST=0.0.0.0 --env QWEN3_TTS_SERVICE_PORT=8771 \
     --env QWEN3_TTS_MODEL=/models/qwen3-tts \
+    --env "QWEN3_TTS_DTYPE=$(env_value QWEN3_TTS_DTYPE bfloat16)" \
+    --env "QWEN3_TTS_GPU_MEMORY_FRACTION=$(env_value QWEN3_TTS_GPU_MEMORY_FRACTION)" \
     --env "QWEN3_TTS_ATTENTION_IMPLEMENTATION=$(env_value QWEN3_TTS_ATTENTION_IMPLEMENTATION eager)" \
     --env "QWEN3_TTS_QUEUE_WAIT_SECONDS=$(env_value QWEN3_TTS_QUEUE_WAIT_SECONDS 30)" \
     --env "QWEN3_TTS_MAX_PENDING=$(env_value QWEN3_TTS_MAX_PENDING 64)" \
