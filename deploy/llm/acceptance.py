@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 import json
+import os
 from pathlib import Path
 import re
 from time import monotonic
@@ -45,10 +46,10 @@ def run_checks(args):
             or not address.path.rstrip("/").endswith("/v1")
         ):
             raise ValueError()
-        token = args.token_file.read_text().strip()
+        token = args.token_file.read_text().strip() if args.token_file else os.environ.get("SAHAYA_ACCEPTANCE_TOKEN", "")
     except (ValueError, OSError):
         raise CheckFailure("Provide an HTTP(S) gateway URL ending in /v1 and a readable token file.") from None
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{32,}", token):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
         raise CheckFailure("Use the same single-line bearer token from the gateway token file.")
     opener = build_opener(RejectRedirects())
 
@@ -56,7 +57,7 @@ def run_checks(args):
         return gateway_request(opener, args.base_url, token, path, payload)
 
     def payload(text, **extra):
-        return {"model": MODEL, "messages": [{"role": "user", "content": text}],
+        return {"model": args.model, "messages": [{"role": "user", "content": text}],
                 "temperature": 0, "max_tokens": 256, **extra}
 
     def generate(body):
@@ -97,7 +98,7 @@ def run_checks(args):
 
     announce("models")
     with request("/models") as response:
-        if MODEL not in {entry["id"] for entry in json.load(response)["data"]}:
+        if args.model not in {entry["id"] for entry in json.load(response)["data"]}:
             raise CheckFailure("Gateway did not advertise the pinned model")
     announce("non_streaming")
     reply = generate(payload("Say hello in one short sentence."))
@@ -111,11 +112,12 @@ def run_checks(args):
     }))
     if json.loads(reply["content"]) != {"answer": 42}:
         raise CheckFailure("Unexpected structured response")
-    announce("reasoning")
-    reply = generate(payload("Think through what 11 times 13 is, then answer.",
-                             max_tokens=1024, chat_template_kwargs={"enable_thinking": True}))
-    if not (reply.get("reasoning") or reply.get("reasoning_content")) or not reply.get("content"):
-        raise CheckFailure("Reasoning and answer were not both present")
+    if args.model == MODEL:
+        announce("reasoning")
+        reply = generate(payload("Think through what 11 times 13 is, then answer.",
+                                 max_tokens=1024, chat_template_kwargs={"enable_thinking": True}))
+        if not (reply.get("reasoning") or reply.get("reasoning_content")) or not reply.get("content"):
+            raise CheckFailure("Reasoning and answer were not both present")
     announce("tool_call")
     function = {"name": "lookup", "description": "Look up a number", "parameters": schema}
     reply = generate(payload(
@@ -137,7 +139,8 @@ def run_checks(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
-    parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--token-file", type=Path)
+    parser.add_argument("--model", default=MODEL)
     parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=2)
     args = parser.parse_args()
     try:

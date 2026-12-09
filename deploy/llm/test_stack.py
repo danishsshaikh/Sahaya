@@ -12,7 +12,7 @@ import acceptance
 from acceptance import RejectRedirects, gateway_request
 from stack import (
     MODEL, classify_failure, print_status, probe_replicas, proxy_config, replica_args, validate,
-    validate_parent_allocations,
+    inventory,
 )
 
 
@@ -60,9 +60,10 @@ class StackValidation(unittest.TestCase):
     def test_parent_and_slice_overlap(self):
         parent = device(1, "GPU")
         child = device(2)
-        inventory = f"GPU 0: NVIDIA H200 (UUID: {parent})\n  MIG slice (UUID: {child})"
+        records = inventory.parse(f"GPU 0: NVIDIA H200 (UUID: {parent})\n  MIG slice Device 0: (UUID: {child})",
+                                  f"nvidia.com/gpu={parent}\nnvidia.com/gpu={child}")
         with self.assertRaisesRegex(ValueError, "parent"):
-            validate_parent_allocations(inventory, [parent, child])
+            inventory.validate_allocations(records, [parent, child], {})
 
     def test_proxy_checks_health_and_forwards_only_supported_routes(self):
         cfg = proxy_config(validate(self.config), 8000)

@@ -1,0 +1,197 @@
+"""Provision and verify the pinned model artifacts."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from fnmatch import fnmatch
+from getpass import getpass
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import shutil
+import sys
+
+from installer import ROOT, SetupError, run
+from llm import stack
+
+
+@dataclass(frozen=True)
+class Model:
+    repo: str
+    revision: str
+    target: str
+    required: tuple[str, ...]
+    source: tuple[str, str] | None = None
+    pattern: str | None = None
+
+    @property
+    def location(self):
+        return ROOT / ".models" / self.target
+
+    @property
+    def marker(self):
+        return ROOT / ".models" / f".verified-{self.target}-{self.revision}.json"
+
+    @property
+    def snapshot(self):
+        return self.location / stack.SNAPSHOT if self.target == "hf" else self.location
+
+
+MODELS = {
+    "llm": Model(stack.MODEL, stack.REVISION, "hf", ("config.json", "model.safetensors.index.json")),
+    "ming": Model("inclusionAI/Ming-3.0-tts-0.5b", "ffd36ab5764c39c7e5565dfed66a3aeeced58ab9",
+                  "ming3-tts", ("config.json", "campplus.onnx", "model.safetensors", "tokenizer_config.json"),
+                  ("inclusionAI/Ming-3.0-tts.git", "c88c023ea6ccc08fd1e7a1d289cb6246c21deff1")),
+    "qwen": Model("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "fd4b254389122332181a7c3db7f27e918eec64e3",
+                   "qwen3-tts", ("config.json", "model.safetensors", "speech_tokenizer/model.safetensors"),
+                   ("QwenLM/Qwen3-TTS.git", "022e286b98fbec7e1e916cb940cdf532cd9f488e")),
+    "enhance": Model("ResembleAI/resemble-enhance", "4e3510ce4a8391159f665903544c5150bee7b2cb",
+                     "resemble-enhance", tuple("enhancer_stage2/" + name for name in (
+                         "hparams.yaml", "ds/G/latest", "ds/G/default/mp_rank_00_model_states.pt"
+                     )), pattern="enhancer_stage2/**"),
+}
+
+
+def selected(site, config):
+    return [name for name, enabled in (
+        ("llm", config.get("managed_llm", True)),
+        ("ming", site.get("SAHAYA_LOCAL_MING", "true") == "true"),
+        ("qwen", site.get("SAHAYA_LOCAL_QWEN", "true") == "true"),
+        ("enhance", site.get("SAHAYA_WITH_ENHANCEMENT") == "true"),
+    ) if enabled]
+
+
+def source_ready(model):
+    if not model.source:
+        return True
+    path = ROOT / ".models/sources" / model.target
+    if not (path / ".git").is_dir():
+        return False
+    commit = run("git", "-C", path, "rev-parse", "HEAD", check=False, capture_output=True)
+    if commit.returncode or commit.stdout.strip() != model.source[1]:
+        return False
+    status = run("git", "-C", path, "status", "--porcelain", check=False, capture_output=True)
+    return status.returncode == 0 and not status.stdout
+
+
+def verified(model):
+    try:
+        entries = json.loads(model.marker.read_text())
+        if not set(model.required) <= entries.keys():
+            return False
+        for name, fingerprint in entries.items():
+            file = model.snapshot / name
+            stats = file.stat()
+            if [stats.st_size, stats.st_mtime_ns] != fingerprint:
+                return False
+        return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def pending(site, config):
+    return [name for name in selected(site, config)
+            if not verified(MODELS[name]) or not source_ready(MODELS[name])]
+
+
+def check_disk(directory, required):
+    free = shutil.disk_usage(directory).free
+    if free < required:
+        raise SetupError(f"Insufficient checkpoint disk space: need {required / 2**30:.1f} GiB, have {free / 2**30:.1f} GiB. Check the deployment quota.")
+
+
+def fetch_checkpoint(model, token):
+    from huggingface_hub import HfApi, snapshot_download
+    if verified(model):
+        return
+    model.location.mkdir(parents=True, exist_ok=True)
+    info = HfApi(token=token).model_info(model.repo, revision=model.revision, files_metadata=True)
+    if info.sha != model.revision:
+        raise SetupError(f"The registry did not return the pinned revision for {model.repo}.")
+    files = {item.rfilename: item for item in info.siblings
+             if not model.pattern or fnmatch(item.rfilename, model.pattern)}
+    if not set(model.required) <= files.keys():
+        raise SetupError(f"The pinned manifest for {model.repo} is missing required files.")
+    options = dict(repo_id=model.repo, revision=model.revision, token=token,
+                   allow_patterns=model.pattern, max_workers=4)
+    options["cache_dir" if model.target == "hf" else "local_dir"] = model.location
+    plan = snapshot_download(**options, dry_run=True)
+    check_disk(model.location, sum(file.file_size for file in plan if file.will_download))
+    print(f"Provisioning pinned checkpoint {model.repo}.", flush=True)
+    snapshot_download(**options)
+    verified_files = {}
+    for name, metadata in files.items():
+        if PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts:
+            raise SetupError("The pinned manifest contains an invalid file path.")
+        file = model.snapshot / name
+        if not file.is_file() or file.stat().st_size != metadata.size:
+            raise SetupError(f"Checkpoint {model.repo} is incomplete. Rerun download.")
+        if metadata.lfs and metadata.lfs.sha256:
+            digest = hashlib.sha256()
+            with file.open("rb") as stream:
+                for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != metadata.lfs.sha256:
+                raise SetupError(f"Checkpoint {model.repo} failed SHA-256 verification. Remove the affected cache entry before retrying.")
+        stats = file.stat()
+        verified_files[name] = [stats.st_size, stats.st_mtime_ns]
+    scratch = model.marker.with_suffix(".tmp")
+    scratch.write_text(json.dumps(verified_files))
+    scratch.replace(model.marker)
+
+
+def fetch_source(model):
+    if not model.source:
+        return
+    repository, revision = model.source
+    path = ROOT / ".models/sources" / model.target
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        run("git", "clone", f"https://github.com/{repository}", path)
+    if run("git", "-C", path, "status", "--porcelain", capture_output=True).stdout:
+        raise SetupError(f"The {model.target} source checkout has local changes.")
+    if not source_ready(model):
+        run("git", "-C", path, "checkout", "--detach", revision)
+    if not source_ready(model):
+        raise SetupError(f"Cannot verify the pinned {model.target} source revision.")
+
+
+def provision(names):
+    from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RevisionNotFoundError
+    import httpx
+    token = None
+    for name in names:
+        model = MODELS[name]
+        try:
+            try:
+                fetch_checkpoint(model, token)
+            except HfHubHTTPError as error:
+                if not isinstance(error, GatedRepoError) and (
+                    error.response is None or error.response.status_code not in (401, 403)
+                ):
+                    raise
+                token = getpass(f"Approved Hugging Face read token for {model.repo}: ").strip()
+                if not token:
+                    raise SetupError("Hugging Face authentication was declined.") from None
+                fetch_checkpoint(model, token)
+        except RevisionNotFoundError:
+            raise SetupError(f"Pinned revision unavailable for {model.repo}. Check the approved repository and revision.") from None
+        except HfHubHTTPError as error:
+            code = error.response.status_code if error.response is not None else "unknown"
+            raise SetupError(f"Hugging Face returned HTTP {code} for {model.repo}. Check repository access and any license approval, then retry.") from None
+        except httpx.TransportError:
+            raise SetupError(f"Network failure downloading {model.repo}. Check trusted registry connectivity and rerun to resume.") from None
+        except OSError as error:
+            raise SetupError(f"Could not write {model.repo} checkpoint data (OS error {error.errno}). Check free disk, quota and permissions; then rerun.") from None
+        fetch_source(model)
+        if name == "enhance":
+            run("chmod", "-R", "a+rX", model.location / "enhancer_stage2")
+
+
+if __name__ == "__main__":
+    try:
+        provision(sys.argv[1:])
+    except (SetupError, KeyboardInterrupt) as error:
+        sys.exit(str(error) or "Download interrupted. Rerun to resume.")
+    except Exception as error:
+        # Do not emit third-party exceptions or tracebacks that may contain auth data.
+        sys.exit(f"Model provisioning failed ({type(error).__name__}). Check registry access, disk space, and the pinned checkpoint, then retry.")

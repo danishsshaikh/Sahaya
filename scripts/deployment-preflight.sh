@@ -229,7 +229,9 @@ case "$RUNTIME" in
     ;;
 esac
 
-data_dir=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")}")
+instance=$(env_value SAHAYA_INSTANCE sahaya)
+[[ "$instance" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || { fail 'Invalid SAHAYA_INSTANCE'; exit 1; }
+data_dir=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/$instance")}")
 if [[ -e "$data_dir" && ! -w "$data_dir" ]]; then
   fail "persistent data directory is not writable: $data_dir"
 else
@@ -255,11 +257,11 @@ elif [[ "$llm_mode" == gateway ]]; then
   if [[ $(env_value OPENAI_BASE_URL) == 'https://api.openai.com/'* ]]; then
     fail 'Configure the private vLLM gateway in OPENAI_BASE_URL.'
   fi
-  if [[ $(env_value DEFAULT_MODEL) != 'openai:Qwen/Qwen3.8-27B-FP8' ]]; then
-    fail 'Gateway mode requires DEFAULT_MODEL=openai:Qwen/Qwen3.8-27B-FP8.'
-  fi
-  if [[ $(env_value OPENAI_MODELS) != 'Qwen/Qwen3.8-27B-FP8' ]]; then
-    fail 'Gateway mode requires OPENAI_MODELS=Qwen/Qwen3.8-27B-FP8.'
+  gateway_model=$(env_value OPENAI_MODELS)
+  if [[ -z "$gateway_model" || $(env_value DEFAULT_MODEL) != "openai:$gateway_model" ]]; then
+    fail 'Set one gateway model and use the matching DEFAULT_MODEL=openai:<model>.'
+  elif [[ $(env_value SAHAYA_JOIN_LLM_NETWORK) == true && "$gateway_model" != 'Qwen/Qwen3.8-27B-FP8' ]]; then
+    fail 'The bundled production gateway serves Qwen/Qwen3.8-27B-FP8.'
   fi
 elif [[ "$llm_mode" != legacy ]]; then
   fail 'SAHAYA_LLM_MODE must be gateway or legacy.'
@@ -310,10 +312,10 @@ if [[ "$MODELS_ONLY" != true && $(env_value SAHAYA_WITH_ENHANCEMENT) == true ]];
 fi
 if [[ "$MODELS_ONLY" != true && "$RUNTIME" == podman ]]; then
   if [[ $(env_value SAHAYA_JOIN_LLM_NETWORK) == true ]]; then
-    podman network exists sahaya-llm || fail 'Start the same-host LLM stack before joining sahaya-llm.'
+    podman network exists "$instance-llm" || fail 'Start the same-host LLM stack before joining sahaya-llm.'
   fi
   if [[ $(env_value SAHAYA_JOIN_RENDER_NETWORK) == true && $(env_value SAHAYA_WITH_VIDEO) != true ]]; then
-    podman network exists sahaya-render || fail 'Start the separate renderer before joining sahaya-render.'
+    podman network exists "$instance-render" || fail 'Start the separate renderer before joining sahaya-render.'
   fi
 fi
 case "$MODE" in
@@ -329,6 +331,11 @@ case "$MODE" in
     needs_qwen=true
     ;;
 esac
+
+[[ $(env_value SAHAYA_LOCAL_MING true) == true ]] || needs_ming=false
+[[ $(env_value SAHAYA_LOCAL_QWEN true) == true ]] || needs_qwen=false
+needs_enhance_gpu=$needs_enhance
+[[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) != cpu ]] || needs_enhance_gpu=false
 
 if [[ "$needs_ming" == true ]]; then
   ming_source=$(resolve_path "$(env_value MING3_TTS_SOURCE_DIR "$ROOT_DIR/.models/sources/ming3-tts")")
@@ -355,7 +362,7 @@ if [[ "$needs_gemma" == true ]]; then
   fi
 fi
 
-if [[ "$MODE" != basic || "$needs_enhance" == true ]]; then
+if [[ "$needs_gemma" == true || "$needs_ming" == true || "$needs_qwen" == true || "$needs_enhance_gpu" == true ]]; then
   if [[ "$RUNTIME" == podman ]]; then
     if ! command -v nvidia-ctk >/dev/null 2>&1; then
       fail 'nvidia-ctk is required to verify Podman CDI devices; ask university IT to install NVIDIA Container Toolkit'
@@ -370,7 +377,7 @@ if [[ "$MODE" != basic || "$needs_enhance" == true ]]; then
         "Gemma:PODMAN_GEMMA_GPU_DEVICE:$needs_gemma" \
         "Ming:PODMAN_MING_GPU_DEVICE:$needs_ming" \
         "Qwen:PODMAN_QWEN_GPU_DEVICE:$needs_qwen" \
-        "Enhancement:PODMAN_ENHANCE_GPU_DEVICE:$needs_enhance"; do
+        "Enhancement:PODMAN_ENHANCE_GPU_DEVICE:$needs_enhance_gpu"; do
         IFS=: read -r label key required <<<"$pair"
         [[ "$required" == true ]] || continue
         device=$(env_value "$key")
@@ -392,7 +399,7 @@ if [[ "$MODE" != basic || "$needs_enhance" == true ]]; then
       "Gemma:GEMMA_GPU_DEVICE:$needs_gemma" \
       "Ming:MING3_GPU_DEVICE:$needs_ming" \
       "Qwen:QWEN3_TTS_GPU_DEVICE:$needs_qwen" \
-      "Enhancement:ENHANCE_GPU_DEVICE:$needs_enhance"; do
+      "Enhancement:ENHANCE_GPU_DEVICE:$needs_enhance_gpu"; do
       IFS=: read -r label key required <<<"$pair"
       [[ "$required" == true ]] || continue
       device=$(env_value "$key")

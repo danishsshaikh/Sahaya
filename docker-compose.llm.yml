@@ -6,4 +6,4 @@ services:
 networks:
   sahaya-llm:
     external: true
-    name: sahaya-llm
+    name: ${SAHAYA_INSTANCE:-sahaya}-llm

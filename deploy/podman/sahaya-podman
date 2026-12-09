@@ -5,13 +5,6 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 ENV_FILE=${SAHAYA_ENV_FILE:-$ROOT_DIR/.env}
 MODE=${SAHAYA_MODE:-}
 DATA_DIR=${SAHAYA_DATA_DIR:-}
-APP_IMAGE=${SAHAYA_APP_IMAGE:-localhost/sahaya-app:local}
-MING_IMAGE=${SAHAYA_MING_IMAGE:-localhost/sahaya-ming3-tts:local}
-QWEN_IMAGE=${SAHAYA_QWEN_IMAGE:-localhost/sahaya-qwen3-tts:local}
-RENDER_IMAGE=${SAHAYA_RENDER_IMAGE:-localhost/sahaya-render:local}
-APP_NETWORK=sahaya-app
-INFERENCE_NETWORK=sahaya-inference
-RENDER_NETWORK=sahaya-render
 
 usage() {
   cat <<'EOF'
@@ -72,13 +65,22 @@ resolve_path() {
 
 source "$ROOT_DIR/deploy/podman/options.sh"
 
-DATA_DIR=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")}")
+INSTANCE=$(env_value SAHAYA_INSTANCE sahaya)
+[[ "$INSTANCE" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || { printf 'Invalid SAHAYA_INSTANCE.\n' >&2; exit 1; }
+APP_IMAGE=${SAHAYA_APP_IMAGE:-localhost/$INSTANCE-app:local}
+MING_IMAGE=${SAHAYA_MING_IMAGE:-localhost/$INSTANCE-ming3-tts:local}
+QWEN_IMAGE=${SAHAYA_QWEN_IMAGE:-localhost/$INSTANCE-qwen3-tts:local}
+RENDER_IMAGE=${SAHAYA_RENDER_IMAGE:-localhost/$INSTANCE-render:local}
+APP_NETWORK=$INSTANCE-app
+INFERENCE_NETWORK=$INSTANCE-inference
+RENDER_NETWORK=$INSTANCE-render
+DATA_DIR=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/$INSTANCE")}")
 MODE=${MODE:-$(env_value SAHAYA_MODE basic)}
 case "$MODE" in basic | ming | tts | gemma-ming | full) ;; *) printf 'Unsupported mode: %s\n' "$MODE" >&2; exit 2 ;; esac
 
-needs_ming() { [[ "$MODE" == ming || "$MODE" == tts || "$MODE" == gemma-ming || "$MODE" == full ]]; }
+needs_ming() { [[ $(env_value SAHAYA_LOCAL_MING true) == true ]] && [[ "$MODE" == ming || "$MODE" == tts || "$MODE" == gemma-ming || "$MODE" == full ]]; }
 needs_gemma() { [[ "$MODE" == gemma-ming || "$MODE" == full ]]; }
-needs_qwen() { [[ "$MODE" == tts || "$MODE" == full ]]; }
+needs_qwen() { [[ $(env_value SAHAYA_LOCAL_QWEN true) == true ]] && [[ "$MODE" == tts || "$MODE" == full ]]; }
 with_postgres() { [[ $(env_value SAHAYA_WITH_POSTGRES false) == true ]]; }
 with_video() { [[ $(env_value SAHAYA_WITH_VIDEO false) == true ]]; }
 
@@ -204,7 +206,7 @@ run_ming() {
   model=$(resolve_path "$(env_value MING3_TTS_MODEL_DIR "$ROOT_DIR/.models/ming3-tts")")
   device=$(env_value PODMAN_MING_GPU_DEVICE)
   gpu_args "$device"
-  podman_with_runtime run --detach --pull=never --name sahaya-ming3-tts --replace --restart=unless-stopped \
+  podman_with_runtime run --detach --pull=never --name "$INSTANCE-ming3-tts" --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias ming3-tts \
     "${GPU_ARGS[@]}" --shm-size 2g \
     --env HF_HOME=/cache/huggingface \
@@ -228,7 +230,7 @@ run_qwen() {
   model=$(resolve_path "$(env_value QWEN3_TTS_MODEL_DIR "$ROOT_DIR/.models/qwen3-tts")")
   device=$(env_value PODMAN_QWEN_GPU_DEVICE)
   gpu_args "$device"
-  podman_with_runtime run --detach --pull=never --name sahaya-qwen3-tts --replace --restart=unless-stopped \
+  podman_with_runtime run --detach --pull=never --name "$INSTANCE-qwen3-tts" --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias qwen3-tts \
     "${GPU_ARGS[@]}" --shm-size 2g \
     --env HF_HOME=/cache/huggingface --env HF_HUB_OFFLINE=1 --env TRANSFORMERS_OFFLINE=1 \
@@ -255,7 +257,7 @@ run_gemma() {
   device=$(env_value PODMAN_GEMMA_GPU_DEVICE)
   image=$(env_value LLAMA_CPP_IMAGE ghcr.io/ggml-org/llama.cpp:server-cuda)
   gpu_args "$device"
-  podman_with_runtime run --detach --pull=never --name sahaya-llama-gemma --replace --restart=unless-stopped \
+  podman_with_runtime run --detach --pull=never --name "$INSTANCE-llama-gemma" --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias llama-gemma \
     "${GPU_ARGS[@]}" --volume "$model_dir:/models:ro" \
     --health-cmd 'curl --fail --silent http://127.0.0.1:8080/health' \
@@ -269,7 +271,7 @@ run_postgres() {
   local password
   password=$(env_value PERSISTENCE_POSTGRES_PASSWORD)
   [[ -n "$password" ]] || { printf 'PERSISTENCE_POSTGRES_PASSWORD is required.\n' >&2; exit 1; }
-  POSTGRES_PASSWORD="$password" podman_with_runtime run --detach --pull=never --name sahaya-postgres --replace --restart=unless-stopped \
+  POSTGRES_PASSWORD="$password" podman_with_runtime run --detach --pull=never --name "$INSTANCE-postgres" --replace --restart=unless-stopped \
     --network "$APP_NETWORK" --network-alias postgres \
     --env POSTGRES_DB=openmaic --env POSTGRES_USER=openmaic --env POSTGRES_PASSWORD \
     --volume "$DATA_DIR/postgres:/var/lib/postgresql/data:U,Z" \
@@ -287,7 +289,7 @@ run_render() {
     RENDER_PREVIEW_MAX_PER_USER; do
     if env_present "$key"; then render_env+=(--env "$key=$(env_value "$key")"); fi
   done
-  podman_with_runtime run --detach --pull=never --name sahaya-render --replace --restart=unless-stopped \
+  podman_with_runtime run --detach --pull=never --name "$INSTANCE-render" --replace --restart=unless-stopped \
     --network "$RENDER_NETWORK" --network-alias render-service \
     --cap-add NET_ADMIN --memory "$(env_value RENDER_SERVICE_MEMORY_LIMIT 8g)" --shm-size 2g \
     "${render_env[@]}" \
@@ -301,7 +303,7 @@ run_app() {
   bind=$(env_value SAHAYA_HTTP_BIND 127.0.0.1)
   port=$(env_value SAHAYA_HTTP_PORT 3000)
   local args=(
-    run --detach --pull=never --name sahaya-app --replace --restart=unless-stopped --init
+    run --detach --pull=never --name "$INSTANCE-app" --replace --restart=unless-stopped --init
     --network "$APP_NETWORK" --network "$INFERENCE_NETWORK"
     --publish "$bind:$port:3000"
     --env-file "$ENV_FILE"
@@ -313,14 +315,16 @@ run_app() {
   if with_video || [[ $(env_value SAHAYA_JOIN_RENDER_NETWORK false) == true ]]; then
     args+=(--network "$RENDER_NETWORK")
   fi
-  if [[ $(env_value SAHAYA_JOIN_LLM_NETWORK false) == true ]]; then args+=(--network sahaya-llm); fi
+  if [[ $(env_value SAHAYA_JOIN_LLM_NETWORK false) == true ]]; then args+=(--network "$INSTANCE-llm"); fi
   if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true ]]; then
     local model device
     model=$(resolve_path "$(env_value SAHAYA_ENHANCE_MODEL_DIR "$ROOT_DIR/.models/resemble-enhance/enhancer_stage2")")
     device=$(env_value PODMAN_ENHANCE_GPU_DEVICE)
-    args+=(--device "$device" --volume "$model:/models/resemble-enhance:ro,z"
-      --env RESEMBLE_ENHANCE_RUN_DIR=/models/resemble-enhance)
-    if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then args+=(--group-add keep-groups); fi
+    if [[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) == cuda* ]]; then
+      args+=(--device "$device")
+      if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then args+=(--group-add keep-groups); fi
+    fi
+    args+=(--volume "$model:/models/resemble-enhance:ro,z" --env RESEMBLE_ENHANCE_RUN_DIR=/models/resemble-enhance)
   fi
   while IFS= read -r endpoint; do
     args+=(--env "$endpoint")
@@ -352,8 +356,8 @@ start_stack() {
 stop_stack() {
   require_podman
   local name
-  for name in sahaya-app sahaya-render sahaya-qwen3-tts sahaya-ming3-tts sahaya-llama-gemma sahaya-postgres; do
-    podman container exists "$name" 2>/dev/null && podman stop --ignore "$name" >/dev/null
+  for name in "$INSTANCE"-{app,render,qwen3-tts,ming3-tts,llama-gemma,postgres}; do
+    if podman container exists "$name" 2>/dev/null; then podman stop --ignore "$name" >/dev/null; fi
   done
   printf 'Sahaya containers stopped. Persistent data was not deleted.\n'
 }
@@ -362,12 +366,12 @@ restart_stack() {
   require_podman
   local found=false name
   local selected=()
-  if with_postgres; then selected+=(sahaya-postgres); fi
-  if needs_gemma; then selected+=(sahaya-llama-gemma); fi
-  if needs_ming; then selected+=(sahaya-ming3-tts); fi
-  if needs_qwen; then selected+=(sahaya-qwen3-tts); fi
-  if with_video; then selected+=(sahaya-render); fi
-  selected+=(sahaya-app)
+  if with_postgres; then selected+=("$INSTANCE-postgres"); fi
+  if needs_gemma; then selected+=("$INSTANCE-llama-gemma"); fi
+  if needs_ming; then selected+=("$INSTANCE-ming3-tts"); fi
+  if needs_qwen; then selected+=("$INSTANCE-qwen3-tts"); fi
+  if with_video; then selected+=("$INSTANCE-render"); fi
+  selected+=("$INSTANCE-app")
   for name in "${selected[@]}"; do
     if podman container exists "$name" 2>/dev/null; then
       podman restart "$name" >/dev/null
@@ -379,7 +383,7 @@ restart_stack() {
 
 status_stack() {
   require_podman
-  podman ps --all --filter 'name=sahaya-' --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+  podman ps --all --filter "name=^${INSTANCE}-(app|render|qwen3-tts|ming3-tts|llama-gemma|postgres|llm-gateway|vllm-[0-9]+)$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 }
 
 backup_data() {
@@ -389,7 +393,7 @@ backup_data() {
   if command -v podman >/dev/null 2>&1; then
     local running
     running=$(podman ps --format '{{.Names}}')
-    if grep -Eq '^(sahaya-app|sahaya-ming3-tts|sahaya-postgres)$' <<<"$running"; then
+    if grep -Eq "^${INSTANCE}-(app|ming3-tts|postgres)$" <<<"$running"; then
       printf 'Stop the app, Ming and PostgreSQL before backing up their data.\n' >&2
       exit 1
     fi
@@ -414,9 +418,10 @@ case "$COMMAND" in
   status) status_stack ;;
   logs)
     require_podman
-    exec podman logs --follow "${1:-sahaya-app}"
+    exec podman logs --follow "${1:-$INSTANCE-app}"
     ;;
   quadlet-install)
+    [[ "$INSTANCE" == sahaya ]] || { printf 'Quadlet requires the default deployment name.\n' >&2; exit 1; }
     exec "$ROOT_DIR/deploy/podman/install-quadlet.sh" --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR"
     ;;
   backup) backup_data "${1:-}" ;;

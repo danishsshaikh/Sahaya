@@ -1,0 +1,7 @@
+# Apply after docker-compose.enhance.yml for CPU enhancement.
+services:
+  openmaic:
+    deploy:
+      resources:
+        reservations:
+          devices: !reset []

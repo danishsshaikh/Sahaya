@@ -5,6 +5,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+
+if __package__:
+    from . import inventory
+else:
+    import inventory
 import re
 import secrets
 import subprocess
@@ -15,12 +20,9 @@ MODEL = "Qwen/Qwen3.8-27B-FP8"
 REVISION = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81"
 SNAPSHOT = f"models--Qwen--Qwen3.8-27B-FP8/snapshots/{REVISION}"
 HAPROXY = "docker.io/library/haproxy:3.2.13-alpine@sha256:5314c30b9908c0edc608eb9ae99bb1c1a4fcb9e52cebbea8f5ec3df128fc7f04"
-CLIENT_NETWORK = "sahaya-llm"
-BACKEND_NETWORK = "sahaya-llm-backend"
-GATEWAY = "sahaya-llm-gateway"
 REPLICA_LABEL = "org.sahaya.llm=replica"
 GATEWAY_LABEL = "org.sahaya.llm=gateway"
-UUID = re.compile(r"(?:MIG|GPU)-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+UUID = inventory.UUID
 TOKEN = re.compile(r"[A-Za-z0-9_.-]{32,}")
 
 
@@ -31,6 +33,10 @@ def validate(config):
     ]:
         if type(config[key]) is not int or not minimum <= config[key] <= maximum:
             raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
+    tp = config["tensor_parallel"]
+    # Attention heads and KV heads from the pinned checkpoint configuration.
+    if 24 % tp or (4 % tp and tp % 4):
+        raise ValueError("Tensor parallelism must partition 24 attention heads and 4 KV heads")
     utilization = config["gpu_memory_utilization"]
     if type(utilization) not in (int, float) or not 0 < utilization <= 1:
         raise ValueError("gpu_memory_utilization must be in (0, 1]")
@@ -49,8 +55,19 @@ def validate(config):
     reserved = config.get("reserved_devices", [])
     if not isinstance(reserved, list) or any(not isinstance(d, str) or not UUID.fullmatch(d) for d in reserved):
         raise ValueError("reserved_devices must contain GPU/MIG UUIDs assigned to other services")
-    seen = {device.lower() for device in reserved}
-    if len(seen) != len(reserved):
+    cdi = config.get("cdi_devices", {})
+    if not isinstance(cdi, dict) or any(
+        not UUID.fullmatch(uuid) or not isinstance(alias, str) or not re.fullmatch(
+            r"(?:GPU|MIG)-[0-9a-fA-F-]{36}|(?:gpu)?[0-9]+|(?:mig)?[0-9]+:[0-9]+", alias.removeprefix(inventory.PREFIX)
+        ) or not alias.startswith(inventory.PREFIX)
+        for uuid, alias in cdi.items()
+    ):
+        raise ValueError("Invalid explicit CDI aliases")
+    sharing = config.get("shared_devices", [])
+    if not isinstance(sharing, list) or any(device not in reserved for device in sharing):
+        raise ValueError("Only explicitly reserved voice devices can be shared")
+    seen = {device.lower() for device in reserved if device not in sharing}
+    if len({device.lower() for device in reserved}) != len(reserved):
         raise ValueError("Duplicate device assignment in reserved_devices")
     ports = {config["gateway_port"]}
     for index, replica in enumerate(replicas, 1):
@@ -73,22 +90,9 @@ def validate(config):
     return replicas
 
 
-def validate_parent_allocations(inventory, allocated):
-    """A whole GPU assignment cannot overlap a slice of the same GPU."""
-    selected = {device.lower() for device in allocated}
-    parent = None
-    for line in inventory.splitlines():
-        if line.startswith("GPU "):
-            identity = UUID.search(line)
-            parent = identity.group().lower() if identity else None
-        elif parent in selected and (identity := UUID.search(line)):
-            if identity.group().lower() in selected:
-                raise ValueError("A MIG assignment overlaps an allocated whole parent GPU")
-
-
-def proxy_config(replicas, port):
+def proxy_config(replicas, port, instance="sahaya"):
     servers = "\n".join(
-        f"  server replica{i} sahaya-vllm-{i}:{replica['port']} check resolvers engine init-addr none"
+        f"  server replica{i} {instance}-vllm-{i}:{replica['port']} check resolvers engine init-addr none"
         for i, replica in enumerate(replicas, 1)
     )
     return f"""defaults
@@ -188,8 +192,9 @@ def probe_report(output):
         print(json.dumps(info), flush=True)
 
 
-def allocation_args(devices, keep_groups):
-    options = [f"--device=nvidia.com/gpu={device}" for device in devices]
+def allocation_args(devices, keep_groups, aliases=None):
+    aliases = aliases or {}
+    options = [f"--device={aliases.get(device, inventory.PREFIX + device)}" for device in devices]
     if keep_groups:
         options += ["--group-add", "keep-groups"]
     return options
@@ -198,7 +203,7 @@ def allocation_args(devices, keep_groups):
 def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
     for index, replica in enumerate(replicas, 1):
         ranks = len(replica["devices"])
-        replica["gpu_args"] = allocation_args(replica["devices"], keep_groups)
+        replica["gpu_args"] = allocation_args(replica["devices"], keep_groups, config.get("cdi_devices"))
         probe = "sahaya-vllm-probe-" + secrets.token_hex(6)
         print(json.dumps({"replica": index, "check": "cuda_nccl_pp", "ranks": ranks}), flush=True)
         try:
@@ -227,12 +232,13 @@ def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
             subprocess.run([*engine, "rm", "-f", probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def print_status(run, ids):
+def print_status(run, ids, instance="sahaya"):
+    gateway = instance + "-llm-gateway"
     for identifier in ids:
         name, state = run("inspect", "--format", "{{.Name}} {{json .State}}", identifier,
                           capture_output=True, timeout=10).stdout.strip().split(" ", 1)
         name = name.lstrip("/")
-        if name != GATEWAY and not re.fullmatch(r"sahaya-vllm-[0-9]{1,2}", name):
+        if name != gateway and not re.fullmatch(rf"{instance}-vllm-[0-9]{{1,2}}", name):
             continue
         state = json.loads(state)
         status = state.get("Status")
@@ -241,7 +247,7 @@ def print_status(run, ids):
         report = {"container": name, "status": status}
         if type(state.get("ExitCode")) is int:
             report["exit_code"] = state["ExitCode"]
-        if name != GATEWAY and (status != "running" or state.get("OOMKilled")):
+        if name != gateway and (status != "running" or state.get("OOMKilled")):
             result = run("logs", "--tail", "80", identifier, capture_output=True, timeout=10)
             code = "vram" if state.get("OOMKilled") else classify_failure(result.stdout + result.stderr)
             report.update(failure=code, action=REMEDIES[code])
@@ -253,10 +259,21 @@ def main():
     parser.add_argument("action", choices=["build", "validate", "preflight", "start", "stop", "status", "config"])
     parser.add_argument("--config", type=Path, default=ROOT / "replicas.json")
     parser.add_argument("--engine", choices=["podman", "docker"], default="podman")
+    parser.add_argument("--instance", default="sahaya")
     parser.add_argument("--oci-runtime", help="Optional configured Podman OCI runtime")
     parser.add_argument("--keep-groups", action="store_true", help="Use crun supplementary device groups")
     parser.add_argument("--replace-stopped", action="store_true", help="Recreate stopped containers owned by this stack")
     args = parser.parse_args()
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args.instance):
+        parser.error("Use a lowercase deployment name with up to 32 letters, digits and hyphens.")
+    namespace = args.instance
+    replica_label, gateway_label = REPLICA_LABEL, GATEWAY_LABEL
+    if namespace != "sahaya":
+        replica_label += "-" + namespace
+        gateway_label += "-" + namespace
+    gateway_name = namespace + "-llm-gateway"
+    client_network = namespace + "-llm"
+    backend_network = namespace + "-llm-backend"
     engine = [args.engine]
     if args.oci_runtime:
         if args.engine != "podman":
@@ -282,18 +299,18 @@ def main():
             run("pull", HAPROXY)
             return
         if args.action == "stop":
-            remove(names(GATEWAY_LABEL))
-            remove(names(REPLICA_LABEL))
+            remove(names(gateway_label))
+            remove(names(replica_label))
             return
         if args.action == "status":
-            ids = names(REPLICA_LABEL) + names(GATEWAY_LABEL)
+            ids = names(replica_label) + names(gateway_label)
             if not ids:
                 print("No Sahaya LLM containers. Run the launcher start command first.")
-            print_status(run, ids)
+            print_status(run, ids, namespace)
             return
         config = json.loads(args.config.read_text())
         replicas = validate(config)
-        gateway = proxy_config(replicas, config["gateway_port"])
+        gateway = proxy_config(replicas, config["gateway_port"], namespace)
         if args.action == "config":
             print(gateway, end="")
             return
@@ -324,14 +341,14 @@ def main():
         # Stop this stack before probing or changing allocations. Probes must see
         # the free memory available to the new replica, not a live worker.
         if args.action == "start" and args.replace_stopped:
-            for label in (REPLICA_LABEL, GATEWAY_LABEL):
+            for label in (replica_label, gateway_label):
                 if names(label, all_containers=False):
                     raise ValueError("Stop the running LLM stack first")
-            for label in (GATEWAY_LABEL, REPLICA_LABEL):
+            for label in (gateway_label, replica_label):
                 ids = names(label)
                 if ids:
                     run("rm", *ids)
-        if names(REPLICA_LABEL) or names(GATEWAY_LABEL):
+        if names(replica_label) or names(gateway_label):
             raise ValueError("Stop the existing LLM stack before running preflight or start")
         token = None
         if args.action == "start":
@@ -341,20 +358,15 @@ def main():
             token = token_file.read_text().strip()
             if not TOKEN.fullmatch(token):
                 raise ValueError("The token file must contain a strong, single-line bearer token")
-        available = set(subprocess.run(["nvidia-ctk", "cdi", "list"], check=True, text=True,
-                                       capture_output=True).stdout.split())
-        inventory = subprocess.run(["nvidia-smi", "-L"], check=True, capture_output=True, text=True).stdout
+        devices = inventory.discover()
         allocated = [device for replica in replicas for device in replica["devices"]]
-        validate_parent_allocations(inventory, allocated + config.get("reserved_devices", []))
-        for replica in replicas:
-            for device in replica["devices"]:
-                if f"nvidia.com/gpu={device}" not in available:
-                    raise ValueError(f"Allocated device {device} is missing from CDI")
+        allocated.extend(config.get("reserved_devices", []))
+        inventory.validate_allocations(devices, set(allocated), config.get("cdi_devices", {}))
         probe_replicas(run, engine, config["image"], replicas, config, weights, args.keep_groups)
         if args.action == "preflight":
             return
 
-        for name, internal in [(CLIENT_NETWORK, False), (BACKEND_NETWORK, True)]:
+        for name, internal in [(client_network, False), (backend_network, True)]:
             inspection = subprocess.run([*engine, "network", "inspect", name], capture_output=True, text=True)
             if inspection.returncode:
                 run("network", "create", *(["--internal"] if internal else []), name)
@@ -365,9 +377,9 @@ def main():
         try:
             for index, replica in enumerate(replicas, 1):
                 run("run", "-d", "--pull=never", "--restart=unless-stopped",
-                    "--name", f"sahaya-vllm-{index}", "--label", REPLICA_LABEL,
-                    "--network", BACKEND_NETWORK, "--shm-size=4g", *replica["gpu_args"], *weights,
-                    "--volume", f"sahaya-vllm-cache-{index}:/root/.cache/vllm",
+                    "--name", f"{namespace}-vllm-{index}", "--label", replica_label,
+                    "--network", backend_network, "--shm-size=4g", *replica["gpu_args"], *weights,
+                    "--volume", f"{namespace}-vllm-cache-{index}:/root/.cache/vllm",
                     "-e", "VLLM_CACHE_ROOT=/root/.cache/vllm",
                     "-e", "VLLM_API_KEY", config["image"], *replica_args(config, replica),
                     env={**os.environ, "VLLM_API_KEY": token})
@@ -377,17 +389,17 @@ def main():
                 file.write(gateway)
             os.chmod(file.name, 0o644)  # no secrets; HAProxy's non-root UID must read it
             os.replace(file.name, config_path)
-            run("run", "--rm", "--pull=never", "--network", BACKEND_NETWORK,
+            run("run", "--rm", "--pull=never", "--network", backend_network,
                 "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z",
                 "--entrypoint", "haproxy", HAPROXY, "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg")
             publish = f"{config['gateway_bind']}:{config['gateway_port']}:{config['gateway_port']}"
             run("run", "-d", "--pull=never", "--restart=unless-stopped",
-                "--name", GATEWAY, "--label", GATEWAY_LABEL,
-                "--network", CLIENT_NETWORK, "--network", BACKEND_NETWORK, "-p", publish,
+                "--name", gateway_name, "--label", gateway_label,
+                "--network", client_network, "--network", backend_network, "-p", publish,
                 "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z", HAPROXY)
         except (subprocess.SubprocessError, OSError):
-            remove(names(GATEWAY_LABEL))
-            remove(names(REPLICA_LABEL))
+            remove(names(gateway_label))
+            remove(names(replica_label))
             raise
     except subprocess.SubprocessError:
         parser.exit(1, "LLM deployment failed during a container or NVIDIA command. Check the selected engine, CDI inventory and container logs locally.\n")

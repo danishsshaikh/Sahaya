@@ -1,33 +1,39 @@
 # Deploy Sahaya
 
-Run these commands as a dedicated deployment user on one Linux x86-64 host.
+Use a dedicated account and checkout on a Linux x86-64 host.
 
-## 1. Prerequisites
+## 1. Host requirements
 
-- Rootless Podman 5.2+, cgroup v2, subordinate UID/GID mappings, and NVIDIA Container Toolkit with CDI. For Docker, see section 7.
-- Seven allocated GPU or MIG devices. Four serve the LLM. Ming, Qwen TTS, and Resemble Enhance each use a separate device. Use FP8-capable Hopper-class or newer hardware. Multi-rank MIG requires CUDA driver API 13.0+, distinct CUDA-visible instances, and NCCL 2.31+ with MNNVL disabled. The supplied image and launcher provide the NCCL settings.
-- Git, curl, Node.js 22.19+, Python 3.10+, and the Hugging Face `hf` CLI. Allow access to source, image, package, and model registries, including Debian Snapshot.
-- Durable storage for application data, checkpoints, and container images. The MP4 renderer requires 8 GiB of effective RAM and iptables support in its container network namespace.
+- Rootless Podman 4.4+ with cgroup v2 and subordinate UID/GID mappings. Quadlet requires Podman 5.2+ and a systemd user manager. For Docker, see section 7.
+- Git, a supported Python 3.10+ interpreter, and registry access. Setup checks host tools and can install a compatible Node.js runtime and Hugging Face client into the checkout. An existing `uv` can bootstrap a private Python. Container builds install their own package managers.
+- For local GPU services, arrange explicit NVIDIA device allocations and an administrator-managed CDI configuration. Production Qwen3.8-27B FP8 requires Hopper-class or newer hardware. Multi-rank MIG additionally requires CUDA driver API 13.0+, distinct CUDA-visible instances, and NCCL 2.31+ with MNNVL disabled. The supplied image and launcher provide the NCCL settings.
+- Persistent application, model and container storage. The default renderer needs iptables inside its container network namespace and 8 GiB effective memory. See the [administrator guide](UNIVERSITY_DEPLOYMENT.md#gpu-topology-and-runtime-options) for its smaller profile.
 
 ## 2. Clone and configure
 
 ```bash
 git clone --branch fix/container-deployment https://github.com/danishsshaikh/Sahaya.git
 cd Sahaya
-deploy/sahaya setup
+deploy/sahaya inspect
+deploy/sahaya install
 ```
 
-Select the seven devices assigned to you from the numbered list, then enter the allowed signup email domain. Setup generates private credentials and validates the configuration. Run setup again to check existing assignments. Use `setup --reconfigure` to change devices or the domain, or `setup --rotate-credentials` to replace the credentials and invalidate existing sessions. Stop services before changing a live configuration.
+Choose only devices allocated to you. The installer lists host GPU and MIG inventory, known CDI names, and memory when available. It asks for the model topology, local or remote voice services, and signup email domain before generating private configuration and credentials. It asks before downloading models, building images, or starting GPU workloads. Rerun it after an interruption to resume.
 
-Keep the checkout private. Application data defaults to `$XDG_DATA_HOME/sahaya` or `~/.local/share/sahaya`. Expose only Sahaya behind a trusted HTTPS reverse proxy. Restrict access through the proxy or a private network. Signup checks the email domain string without verifying mailbox ownership.
+PP4, TP1, 16,384 tokens, two concurrent sequences and 90% vLLM memory utilization are starting values. Choose parallelism and replica count for your allocation. Shared GPU estimates are a capacity screen. Startup checks visibility and communication, and acceptance testing must establish actual memory fit under load. The production model and FP8 precision stay fixed.
+
+Stop this deployment before `deploy/sahaya setup --reconfigure` or `deploy/sahaya setup --rotate-credentials`. For staging, use a separate checkout and a unique `--instance`. When local production FP8 is incompatible, configure an approved independent OpenAI-compatible endpoint. The included Ming and Qwen TTS images use BF16 on GPU. Remote TTS endpoints require private connectivity and shared voice storage. Resemble Enhance also supports CPU.
 
 ## 3. Download models
 
+To run individual stages, use:
+
 ```bash
+deploy/sahaya setup
 deploy/sahaya download
 ```
 
-The command downloads the pinned Qwen LLM, Ming and Qwen TTS models, and Resemble Enhance checkpoint. It can be rerun to resume setup.
+The downloader provisions only selected local artifacts, verifies the pinned checkpoint and source revisions, and reuses completed downloads.
 
 ## 4. Build images
 
@@ -42,46 +48,32 @@ deploy/sahaya start
 deploy/sahaya status
 ```
 
-Startup checks GPU compatibility before loading the LLM. If startup fails partway, fix the reported issue and run `deploy/sahaya stop` before retrying.
+Expose only the app behind a trusted HTTPS proxy. Restrict access at the proxy or private network. Signup checks the email domain string without verifying mailbox ownership.
 
 ## 6. Verify and operate
 
-Once the services are ready, run:
-
 ```bash
 deploy/sahaya verify
+deploy/sahaya stop
 ```
 
-With an authorized account, generate a staging classroom, verify Ming and Qwen Enhanced narration, and play an exported MP4. If verification fails, share the sanitized GPU preflight and inference output. Redact raw container logs before sharing.
+Run verification after warm-up. Before stopping staging, generate and edit a classroom, exercise available narration and voice features, and play an exported MP4. Record peak resource use, inference latency, and throughput. Verify persistence across recreation. Share only sanitized diagnostics.
 
 | Service | Default port | Access |
 | --- | ---: | --- |
-| Sahaya | 3000 | Loopback, behind the HTTPS proxy |
+| Sahaya | 3000 | Loopback, behind HTTPS proxy |
 | Model gateway | 8000 | Loopback, bearer token for inference |
 | vLLM replica | 8001 | Private container network |
 | Ming / Qwen TTS | 8773 / 8771 | Private container network |
 | MP4 renderer | 9000 | Private container network |
 | Resemble Enhance | — | Local worker |
 
-Stop services when needed. Persistent data stays on disk.
-
-```bash
-deploy/sahaya stop
-```
-
 ## 7. Docker Compose alternative
 
-Use Docker Engine with CDI enabled, NVIDIA Container Toolkit configured for Docker GPU reservations, and Docker Compose 2.24+ with Buildx. Complete sections 2–3, then run:
+Use Docker Engine with CDI enabled, NVIDIA Container Toolkit configured for Docker GPU reservations, and Compose 2.24+ with Buildx.
 
 ```bash
-deploy/sahaya build --engine docker
-deploy/sahaya start --engine docker
-deploy/sahaya status --engine docker
-deploy/sahaya verify --engine docker
+deploy/sahaya install --engine docker
 ```
 
-Use `deploy/sahaya stop --engine docker` to stop services. Back up the Compose `openmaic-data` volume for recovery.
-
-## Optional operations
-
-See the administrator guide for [manual configuration and split-host deployment](UNIVERSITY_DEPLOYMENT.md#advanced-deployments), [automatic startup with Quadlet](UNIVERSITY_DEPLOYMENT.md#optional-automatic-startup-with-quadlet), and [backup and restore](UNIVERSITY_DEPLOYMENT.md#backup-and-restore).
+Subsequent commands use the saved engine. Back up the Compose application data volume. See [advanced configuration](UNIVERSITY_DEPLOYMENT.md#advanced-deployments), [optional startup](UNIVERSITY_DEPLOYMENT.md#optional-automatic-startup-with-quadlet), and [backup and restore](UNIVERSITY_DEPLOYMENT.md#backup-and-restore).

@@ -119,6 +119,22 @@ namespace firewall support and keep egress lockdown enabled.
 
 ## Advanced deployments
 
+### Isolated staging
+
+Use a fresh checkout, separate persistent storage, and a unique instance name. The guided setup
+offers distinct loopback ports for a named instance. Review the host's allocated GPUs and free
+memory before approving startup.
+
+```bash
+deploy/sahaya inspect
+deploy/sahaya setup --instance sahaya-stage
+```
+
+Set `--oci-runtime runc` during setup if the host uses runc. Set `--keep-groups` only with crun
+and administrator-approved device groups. Use the independent endpoint option on staging hardware
+that cannot run the production FP8 configuration. Select the staging model and serving stack
+after checking the live GPU, driver and allocation. Quadlet below manages the default instance.
+
 ### Manual configuration
 
 Use `deploy/sahaya setup` for the single-host baseline. To configure services manually, start

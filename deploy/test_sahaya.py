@@ -1,5 +1,5 @@
-import importlib.machinery
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,15 +8,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-
 ROOT = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader("sahaya_cli", str(ROOT / "deploy/sahaya"))
-spec = importlib.util.spec_from_loader(loader.name, loader)
+spec = importlib.util.spec_from_file_location("sahaya_cli", ROOT / "deploy/sahaya.py")
 cli = importlib.util.module_from_spec(spec)
-loader.exec_module(cli)
+spec.loader.exec_module(cli)
 
 
 def device(number, kind="MIG"):
@@ -29,7 +28,8 @@ class InteractiveSetup(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         for name in (
-            "deploy/sahaya", "deploy/llm/stack.py", "deploy/llm/replicas.example.json",
+            "deploy/sahaya", "deploy/sahaya.py", "deploy/installer.py", "deploy/assets.py",
+            "deploy/llm/stack.py", "deploy/llm/inventory.py", "deploy/llm/replicas.example.json",
             "deploy/production.features.env", "scripts/prepare-deployment-env.mjs",
         ):
             target = self.root / name
@@ -39,177 +39,208 @@ class InteractiveSetup(unittest.TestCase):
         self.token = self.root / "deploy/llm/gateway-token"
         self.site = self.root / ".env.site"
         self.environment = self.root / ".env"
-        self.devices = [device(n) for n in range(1, 9)] + [device(9, "GPU")]
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.fake_output("nvidia-ctk", "\n".join([
-            "nvidia.com/gpu=0", "nvidia.com/gpu=all",
-            *(f"nvidia.com/gpu={uuid}" for uuid in self.devices),
-        ]))
-        self.fake_output("nvidia-smi", "\n".join([
-            f"GPU 0: NVIDIA H200 (UUID: {self.devices[-1]})",
-            *(f"  MIG 1g.18gb Device {i}: (UUID: {uuid})" for i, uuid in enumerate(self.devices[:-1])),
-        ]))
+        managed = self.root / ".models/tools/hf/bin"
+        managed.mkdir(parents=True)
+        self.fake("python", "printf '1.13.0\\n'\n", managed)
+        self.fake("hf", "printf 'download help\\n'\n", managed)
+        self.fake("podman", '''
+case "$1" in --version) echo 'podman version 6.2.1';; --runtime) shift 2;; esac
+case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; esac
+''')
 
-    def fake_output(self, name, output):
-        target = self.bin / name
-        target.write_text("#!/bin/sh\ncat <<'FIXTURE'\n" + output + "\nFIXTURE\n")
+    def fake(self, name, body, directory=None):
+        target = (directory or self.bin) / name
+        target.write_text("#!/bin/sh\n" + body)
         target.chmod(0o700)
 
-    def setup(self, answers="", *flags, succeeds=True):
+    def set_inventory(self, mig=True, aliases=True, slots=4):
+        parents = [device(100 + index, "GPU") for index in range(2)]
+        cards, stats, cdi = [], [], []
+        for index, uuid in enumerate(parents):
+            cards.append(f"GPU {index}: NVIDIA H200 (UUID: {uuid})")
+            stats.append(f"{uuid}, {81920 if index == 0 else 49152}, {65536 if index == 0 else 43008}, 9.0")
+            cdi.append(f"nvidia.com/gpu={index}" if aliases else f"nvidia.com/gpu={uuid}")
+            if mig:
+                for slice_index in range(slots // 2):
+                    mig_uuid = device(1 + index * (slots // 2) + slice_index)
+                    cards.append(f"  MIG 1g.18gb Device {slice_index}: (UUID: {mig_uuid})")
+                    cdi.append(f"nvidia.com/gpu={index}:{slice_index}" if aliases else f"nvidia.com/gpu={mig_uuid}")
+        self.fake("nvidia-smi", "case \"$1\" in\n-L) cat <<'FIXTURE'\n" + "\n".join(cards) +
+                  "\nFIXTURE\n;;\n*) cat <<'FIXTURE'\n" + "\n".join(stats) + "\nFIXTURE\n;;\nesac\n")
+        self.fake("nvidia-ctk", "cat <<'FIXTURE'\n" + "\n".join(cdi) + "\nFIXTURE\n")
+
+    def execute(self, answers=(), *flags, succeeds=True, running="", action="setup"):
         result = subprocess.run(
-            [sys.executable, self.root / "deploy/sahaya", "setup", *flags], input=answers,
+            [self.root / "deploy/sahaya", action, *flags], input="\n".join(answers) + ("\n" if answers else ""),
             capture_output=True, text=True, cwd=self.bin,
-            env={**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}, timeout=20,
+            env={**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"], "TEST_RUNNING": running},
+            timeout=20,
         )
         self.assertEqual(result.returncode == 0, succeeds, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    def read_settings(self, path):
-        return dict(
-            line.split("=", 1) for line in path.read_text().splitlines() if line and not line.startswith("#")
-        )
+    def read_settings(self):
+        return dict(line.split("=", 1) for line in self.site.read_text().splitlines() if line and not line.startswith("#"))
 
     def snapshot(self):
         return {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in
                 (self.replicas, self.token, self.site, self.environment)}
 
-    def test_setup_validates_and_preserves_single_source_allocations(self):
-        output = self.setup("1\n1\n2\n3\n4\n9\n5\n6\n7\n@bad\nExample.EDU\n")
+    def test_mig_index_aliases_and_overlap_under_seven_host_devices(self):
+        self.set_inventory()
+        # GPUs and their children appear together. Reject an alias of an already
+        # selected rank as well as its parent before choosing distinct MIG ranks.
+        prompts = ["l"] + [""] * 7 + ["2", "2", "1", "3", "5", "6"] + ["s", "s", "s", "", "Example.EDU", "y"]
+        output = self.execute(prompts, "--instance", "sahaya-stage", "--oci-runtime", "runc")
         self.assertIn("already assigned", output)
-        self.assertIn("overlaps an allocated whole parent GPU", output)
-        self.assertIn("without an address", output)
-        self.assertIn("MIG 1g.18gb", output)
+        self.assertIn("1g.18gb", output)
         config = json.loads(self.replicas.read_text())
-        self.assertEqual(config["replicas"][0]["devices"], self.devices[:4])
-        self.assertEqual(config["reserved_devices"], self.devices[4:7])
-        site = self.read_settings(self.site)
-        self.assertEqual(site["OPENMAIC_ALLOWED_EMAIL_DOMAIN"], "example.edu")
-        for (_, podman_key, docker_key), uuid in zip(cli.TTS_DEVICES, self.devices[4:7]):
-            self.assertEqual(site[podman_key], "nvidia.com/gpu=" + uuid)
-            self.assertEqual(site[docker_key], uuid)
+        self.assertEqual(config["replicas"][0]["devices"], [device(n) for n in range(1, 5)])
+        self.assertEqual(config["cdi_devices"][device(4)], "nvidia.com/gpu=1:1")
+        site = self.read_settings()
+        self.assertEqual(site["SAHAYA_HTTP_PORT"], "13000")
+        self.assertEqual(site["SAHAYA_PODMAN_RUNTIME"], "runc")
         token = self.token.read_text().strip()
         self.assertRegex(token, r"^[a-f0-9]{64}$")
-        self.assertRegex(site["OPENMAIC_SESSION_SIGNING_SECRET"], r"^[a-f0-9]{64}$")
-        self.assertNotEqual(token, site["OPENMAIC_SESSION_SIGNING_SECRET"])
         self.assertNotIn(token, output)
-        self.assertNotIn(site["OPENMAIC_SESSION_SIGNING_SECRET"], output)
-        env = self.read_settings(self.environment)
-        self.assertEqual(env["OPENAI_API_KEY"], token)
-        self.assertEqual(env["NEXT_PUBLIC_ENABLE_VIDEO_EXPORT"], "true")
-        self.assertEqual(env["NEXT_PUBLIC_FEATURE_CLASSROOM_CHAT"], "false")
+        self.assertIn("NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=true", self.environment.read_text())
         for path in (self.site, self.environment, self.token):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         before = self.snapshot()
-        self.setup()
+        self.execute()
         self.assertEqual(before, self.snapshot())
-        self.environment.unlink()
-        self.setup()
-        self.assertEqual(self.environment.read_bytes(), before[self.environment][0])
+        self.assertIn("Model provisioning declined", self.execute(("n",), action="install", succeeds=False))
+        self.assertEqual(before, self.snapshot())
+        output = self.execute((), "--rotate-credentials", succeeds=False, running="sahaya-stage-app\n")
+        self.assertIn("running services", output)
+        self.assertEqual(before, self.snapshot())
+        self.execute(("y",), "--rotate-credentials")
+        self.assertNotEqual(token, self.token.read_text().strip())
+        self.assertEqual(before[self.replicas][0], self.replicas.read_bytes())
 
-    def test_reconfigure_and_explicit_rotation_preserve_other_fields(self):
-        self.setup("1\n2\n3\n4\n5\n6\n7\nexample.edu\n")
-        original = self.read_settings(self.site)
-        with self.site.open("a") as site:
-            site.write('SARVAM_API_KEY="private optional credential"\nSAHAYA_DATA_DIR=/example/data\n')
-        subprocess.run(["node", "scripts/prepare-deployment-env.mjs"], cwd=self.root, check=True, capture_output=True)
-        self.setup("\n\n\n\n8\n\n\nother.edu\n", "--reconfigure")
-        current = self.read_settings(self.site)
-        self.assertEqual(current["OPENMAIC_ALLOWED_EMAIL_DOMAIN"], "other.edu")
-        self.assertEqual(current["MING3_GPU_DEVICE"], self.devices[7])
-        for key in ("OPENAI_API_KEY", "OPENMAIC_SESSION_SIGNING_SECRET"):
-            self.assertEqual(current[key], original[key])
-        self.assertEqual(current["SARVAM_API_KEY"], '"private optional credential"')
-        self.assertEqual(current["SAHAYA_DATA_DIR"], "/example/data")
-        self.assertEqual(json.loads(self.replicas.read_text())["reserved_devices"], [self.devices[7], *self.devices[5:7]])
-        output = self.setup("", "--rotate-credentials")
-        updated = self.read_settings(self.site)
-        self.assertNotEqual(updated["OPENAI_API_KEY"], current["OPENAI_API_KEY"])
-        self.assertNotEqual(updated["OPENMAIC_SESSION_SIGNING_SECRET"], current["OPENMAIC_SESSION_SIGNING_SECRET"])
-        self.assertEqual(updated["OPENAI_API_KEY"], self.token.read_text().strip())
-        self.assertEqual(updated["MING3_GPU_DEVICE"], current["MING3_GPU_DEVICE"])
-        self.assertEqual(updated["SARVAM_API_KEY"], current["SARVAM_API_KEY"])
-        self.assertNotIn(updated["OPENAI_API_KEY"], output)
+    def test_two_whole_gpu_config_shares_explicitly_and_uses_cpu_enhancer(self):
+        self.set_inventory(mig=False, aliases=False)
+        args = ["l", "1", "1", "1", "", "", "0.6", "", "1", "g", "1", "g", "2", "c"]
+        output = self.execute(args + ["y", "4096", "", "example.edu", "y"])
+        self.assertIn("Estimated peak Ming VRAM", output)
+        self.assertIn("estimated shared peak", output)
+        config = json.loads(self.replicas.read_text())
+        self.assertEqual(config["shared_devices"], [device(100, "GPU")])
+        self.assertEqual(config["reserved_devices"], [device(100, "GPU"), device(101, "GPU")])
+        self.assertEqual(self.read_settings()["RESEMBLE_ENHANCE_DEVICE"], "cpu")
 
-    def test_cancellation_and_missing_cdi_do_not_write_configuration(self):
-        self.assertIn("cancelled", self.setup("1\nq\n", succeeds=False))
-        self.fake_output("nvidia-ctk", "nvidia.com/gpu=all\nnvidia.com/gpu=" + self.devices[0])
-        self.assertIn("Found 1 GPU/MIG", self.setup(succeeds=False))
-        self.assertFalse(any(path.exists() for path in (self.site, self.environment, self.replicas, self.token)))
-
-    def test_operator_managed_env_is_preserved(self):
-        self.environment.write_text("OPENAI_API_KEY=existing\n")
-        self.environment.chmod(0o600)
-        self.assertIn("Restore .env.site", self.setup(succeeds=False))
-        self.assertEqual(self.environment.read_text(), "OPENAI_API_KEY=existing\n")
+    def test_sharing_over_budget_and_cancellation_leave_configuration_absent(self):
+        self.set_inventory(mig=False)
+        args = ["l", "1", "1", "1", "", "", "0.8", "", "1", "g", "1", "s", "s"]
+        output = self.execute(args + ["y", "8192", "", "example.edu"], succeeds=False)
+        self.assertIn("exceeding", output)
+        self.assertFalse(self.site.exists())
         self.assertFalse(self.token.exists())
 
+    def test_missing_cdi_lists_host_devices_but_prevents_local_allocation(self):
+        self.set_inventory(mig=False)
+        self.fake("nvidia-ctk", "exit 1\n")
+        output = self.execute(["l"], succeeds=False)
+        self.assertIn("no matching CDI name", output)
+        self.assertIn("No selectable GPU", output)
+        self.assertFalse(self.site.exists())
 
-class DeploymentCommands(unittest.TestCase):
-    def test_failed_publish_restores_existing_files(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            directory = Path(scratch)
-            first, second = directory / "token", directory / "site"
-            first.write_bytes(b"original token")
-            second.write_bytes(b"original settings")
-            replace = os.replace
+    def test_engine_unavailable_and_operator_managed_env(self):
+        self.set_inventory()
+        self.fake("podman", "echo 'podman version 4.1.0'\n")
+        self.assertIn("4.4+ is required", self.execute(succeeds=False))
+        self.environment.write_text("OPENAI_API_KEY=existing\n")
+        self.environment.chmod(0o600)
+        self.assertIn("Restore .env.site", self.execute(succeeds=False))
+        self.assertEqual(self.environment.read_text(), "OPENAI_API_KEY=existing\n")
 
-            def fail_second(staged, target):
-                if staged.name == "new-site":
-                    raise PermissionError("fixture write failure")
-                replace(staged, target)
 
-            with patch.object(cli.os, "replace", side_effect=fail_second):
-                with self.assertRaises(PermissionError):
-                    cli.publish_config(directory, {first: b"replacement token", second: b"replacement settings"})
-            self.assertEqual(first.read_bytes(), b"original token")
-            self.assertEqual(second.read_bytes(), b"original settings")
+class Validation(unittest.TestCase):
+    def test_interrupted_download_resumes_and_verified_snapshot_is_reused(self):
+        payload = b"fixture checkpoint"
+        file = SimpleNamespace(rfilename="model.safetensors", size=len(payload),
+                               lfs=SimpleNamespace(sha256=hashlib.sha256(payload).hexdigest()))
+        model = cli.assets.Model("test/model", "pinned", "fake", ("model.safetensors",))
+        attempts = []
 
-    def test_start_routes_to_existing_launchers(self):
-        for engine in ("podman", "docker"):
-            with patch.object(cli, "run") as run:
-                cli.operate("start", engine)
-            llm, app = [call.args for call in run.call_args_list]
-            self.assertEqual(llm[2:], ("--engine", engine, "start", "--replace-stopped"))
-            if engine == "podman":
-                self.assertEqual(app[1:], ("--mode", "tts", "start"))
-            else:
-                self.assertEqual(app[:2], ("docker", "compose"))
-                self.assertEqual(app[-3:], ("up", "--wait", "--no-build"))
+        def snapshot_download(**options):
+            if options.get("dry_run"):
+                return [SimpleNamespace(file_size=len(payload), will_download=True)]
+            attempts.append(options["revision"])
+            if len(attempts) == 1:
+                raise ConnectionError("simulated network interruption")
+            (options["local_dir"] / file.rfilename).write_bytes(payload)
 
-    def test_status_and_stop_check_both_stacks(self):
-        for engine, app_status in (("podman", "status"), ("docker", "ps")):
-            for action in ("status", "stop"):
-                with patch.object(cli, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
-                    self.assertEqual(cli.operate(action, engine), 0)
-                self.assertEqual(run.call_args_list[0].args[-1], app_status if action == "status" else "stop")
-                self.assertEqual(run.call_args_list[1].args[-1], action)
+        hub = SimpleNamespace(
+            HfApi=lambda **_: SimpleNamespace(model_info=lambda *_args, **_kwargs: SimpleNamespace(
+                sha="pinned", siblings=[file],
+            )),
+            snapshot_download=snapshot_download,
+        )
+        with tempfile.TemporaryDirectory() as root, patch.object(cli.assets, "ROOT", Path(root)), patch.dict(
+            sys.modules, {"huggingface_hub": hub}
+        ):
+            with self.assertRaises(ConnectionError):
+                cli.assets.fetch_checkpoint(model, None)
+            self.assertFalse(cli.assets.verified(model))
+            cli.assets.fetch_checkpoint(model, None)
+            self.assertTrue(cli.assets.verified(model))
+            cli.assets.fetch_checkpoint(model, None)
+        self.assertEqual(attempts, ["pinned", "pinned"])
 
-    def test_download_uses_pinned_revisions_and_can_be_rerun(self):
-        def fake_run(*args, **_kwargs):
-            if args[:2] == ("git", "clone"):
-                args[-1].mkdir()
-            return subprocess.CompletedProcess(args, 0, stdout="")
+    def test_alias_and_access_validation(self):
+        gpu, mig = device(1, "GPU"), device(2)
+        records = cli.inventory.parse(f"GPU 0: H200 (UUID: {gpu})\n  MIG 1g.18gb Device 3: (UUID: {mig})",
+                                      "nvidia.com/gpu=gpu0\nnvidia.com/gpu=mig0:3")
+        self.assertEqual(records[mig.lower()].parent, gpu)
+        self.assertEqual(records[mig.lower()].aliases, ["nvidia.com/gpu=mig0:3"])
+        records[mig.lower()].access = "denied by NVML"
+        with self.assertRaisesRegex(ValueError, "lacks access"):
+            cli.inventory.require_selected(records, mig, "nvidia.com/gpu=mig0:3")
 
-        with tempfile.TemporaryDirectory() as scratch, patch.object(cli, "ROOT", Path(scratch)):
-            with patch.object(cli, "run", side_effect=fake_run) as run:
-                cli.download()
-                cli.download()
-        args = [call.args for call in run.call_args_list]
-        downloads = [command for command in args if command[:2] == ("hf", "download")]
-        self.assertEqual(len(downloads), 8)
-        self.assertEqual(downloads[:4], downloads[4:])
-        self.assertEqual(downloads[0][2:5], (cli.stack.MODEL, "--revision", cli.stack.REVISION))
-        self.assertEqual([cmd[4] for cmd in downloads[1:4]], [
-            "ffd36ab5764c39c7e5565dfed66a3aeeced58ab9",
-            "fd4b254389122332181a7c3db7f27e918eec64e3",
-            "4e3510ce4a8391159f665903544c5150bee7b2cb",
-        ])
-        self.assertEqual(len([command for command in args if command[:2] == ("git", "clone")]), 2)
-        self.assertEqual({cmd[-1] for cmd in args if "checkout" in cmd}, {
-            "c88c023ea6ccc08fd1e7a1d289cb6246c21deff1", "022e286b98fbec7e1e916cb940cdf532cd9f488e",
-        })
-        self.assertIn(("chmod", "-R", "a+rX", ".models/resemble-enhance/enhancer_stage2"), args)
+    def test_custom_runtime_and_docker_cpu_override(self):
+        _, _, llm = cli.commands({"SAHAYA_INSTANCE": "stage", "SAHAYA_PODMAN_RUNTIME": "crun",
+                                   "PODMAN_KEEP_GROUPS": "true"}, "podman")
+        self.assertEqual(llm[-5:], ["--instance", "stage", "--oci-runtime", "crun", "--keep-groups"])
+        _, app, _ = cli.commands({"RESEMBLE_ENHANCE_DEVICE": "cpu", "SAHAYA_WITH_ENHANCEMENT": "true",
+                                  "SAHAYA_LOCAL_MING": "false"}, "docker")
+        self.assertIn("docker-compose.enhance-cpu.yml", app)
+        self.assertNotIn("gpu-ming", app)
+
+    def test_stopped_deployment_uses_only_its_owned_commands(self):
+        with patch.object(cli, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertEqual(cli.operate("stop", "podman", {"SAHAYA_INSTANCE": "stage"}, {}), 0)
+        self.assertIn("--env-file", run.call_args_list[0].args)
+        self.assertIn("stage", run.call_args_list[1].args)
+        self.assertFalse(cli.owns_name("sahaya-manim-publisher", "sahaya"))
+        self.assertFalse(cli.owns_name("stage-other-app", "stage"))
+
+    def test_missing_host_utility_and_declined_node_install(self):
+        with patch.object(cli.installer, "output", return_value=""):
+            with self.assertRaisesRegex(cli.SetupError, "sudo apt-get install -- curl"):
+                cli.installer.check_utilities("curl")
+            with patch.object(cli.installer.platform, "system", return_value="Linux"), patch.object(
+                cli.installer.platform, "machine", return_value="x86_64"
+            ), patch.object(cli.installer, "confirm", return_value=False):
+                with self.assertRaisesRegex(cli.SetupError, "Node.js installation declined"):
+                    cli.installer.node()
+
+    def test_missing_hf_and_declined_local_install(self):
+        with patch.object(cli.installer, "output", return_value=""), patch.object(cli.installer, "confirm", return_value=False):
+            with self.assertRaisesRegex(cli.SetupError, "installation declined"):
+                cli.installer.hf_python()
+
+    def test_missing_venv_reports_distribution_package(self):
+        with patch.object(cli.installer.importlib.util, "find_spec", return_value=None), patch.object(cli.installer.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(cli.SetupError, "sudo apt-get install python"):
+                cli.installer.hf_python()
+
+    def test_disk_gate_reports_required_and_available_space(self):
+        with patch.object(cli.assets.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(50, 40, 10)):
+            with self.assertRaisesRegex(cli.SetupError, "Insufficient checkpoint disk"):
+                cli.assets.check_disk(ROOT, 30)
 
 
 if __name__ == "__main__":

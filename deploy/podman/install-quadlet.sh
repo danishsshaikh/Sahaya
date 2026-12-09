@@ -35,9 +35,9 @@ DATA_DIR=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOM
 MODE=${MODE:-$(env_value SAHAYA_MODE basic)}
 case "$MODE" in basic | ming | tts | gemma-ming | full) ;; *) printf 'Unsupported mode: %s\n' "$MODE" >&2; exit 2 ;; esac
 
-needs_ming() { [[ "$MODE" == ming || "$MODE" == tts || "$MODE" == gemma-ming || "$MODE" == full ]]; }
+needs_ming() { [[ $(env_value SAHAYA_LOCAL_MING true) == true ]] && [[ "$MODE" == ming || "$MODE" == tts || "$MODE" == gemma-ming || "$MODE" == full ]]; }
 needs_gemma() { [[ "$MODE" == gemma-ming || "$MODE" == full ]]; }
-needs_qwen() { [[ "$MODE" == tts || "$MODE" == full ]]; }
+needs_qwen() { [[ $(env_value SAHAYA_LOCAL_QWEN true) == true ]] && [[ "$MODE" == tts || "$MODE" == full ]]; }
 quadlet_gpu_args() {
   local device=$1
   if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then
@@ -119,10 +119,12 @@ if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true ]]; then
   model=$(resolve_path "$(env_value SAHAYA_ENHANCE_MODEL_DIR "$ROOT_DIR/.models/resemble-enhance/enhancer_stage2")")
   if [[ "$model" == *[$'\n%"\\:']* ]]; then printf '%s\n' 'Invalid Quadlet enhancement model path.' >&2; exit 1; fi
   enhancement_settings=$(printf '%s\n' \
-    "AddDevice=$(env_value PODMAN_ENHANCE_GPU_DEVICE)" \
     "Environment=RESEMBLE_ENHANCE_RUN_DIR=/models/resemble-enhance" \
     "Volume=$model:/models/resemble-enhance:ro,z")
-  if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then enhancement_settings+=$'\nGroupAdd=keep-groups'; fi
+  if [[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) != cpu ]]; then
+    enhancement_settings+=$'\n'"AddDevice=$(env_value PODMAN_ENHANCE_GPU_DEVICE)"
+    if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then enhancement_settings+=$'\nGroupAdd=keep-groups'; fi
+  fi
 fi
 
 bind=$(env_value SAHAYA_HTTP_BIND 127.0.0.1)
