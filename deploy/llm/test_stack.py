@@ -12,7 +12,7 @@ import acceptance
 from acceptance import RejectRedirects, gateway_request
 from stack import (
     MODEL, classify_failure, print_status, probe_replicas, proxy_config, replica_args, validate,
-    inventory,
+    inventory, STAGING_IMAGE, STAGING_MODEL, STAGING_PROFILE, snapshot_path,
 )
 
 
@@ -34,6 +34,18 @@ class StackValidation(unittest.TestCase):
             "--max-model-len": "16384", "--gpu-memory-utilization": "0.9",
         }.items():
             self.assertEqual(args[args.index(flag) + 1], value)
+
+    def test_tyrone_staging_uses_single_rank_fp16_and_its_own_snapshot(self):
+        self.config.update(profile=STAGING_PROFILE, image=STAGING_IMAGE,
+                           pipeline_parallel=1, tensor_parallel=1, max_context=8192)
+        self.config["replicas"][0]["devices"] = [device(0, "GPU")]
+        replica, = validate(self.config)
+        args = replica_args(self.config, replica)
+        self.assertEqual(args[0], "/weights/" + snapshot_path(self.config))
+        self.assertEqual(args[args.index("--served-model-name") + 1], STAGING_MODEL)
+        self.assertEqual(args[args.index("--dtype") + 1], "float16")
+        self.assertNotIn("--quantization", args)
+        self.assertEqual(args[args.index("--cpu-offload-gb") + 1], "0")
 
     def test_requires_exact_distinct_cdi_uuids(self):
         for invalid in [[], [device(0)] * 4, ["all", device(1), device(2), device(3)]]:

@@ -26,17 +26,19 @@ def cuda_devices():
     return driver_version.value, identities
 
 
-def check_architecture(snapshot, pp, context):
+def check_architecture(snapshot, pp, context, staging):
     from vllm import ModelRegistry
     from vllm.config import ModelConfig
     from vllm.model_executor.models.interfaces import supports_pp
 
     config = json.loads((Path(snapshot) / "config.json").read_text())
-    if config.get("architectures") != ["Qwen3_5ForConditionalGeneration"]:
+    expected = "Qwen3ForCausalLM" if staging else "Qwen3_5ForConditionalGeneration"
+    if config.get("architectures") != [expected]:
         raise RuntimeError("Unexpected checkpoint architecture")
-    if config.get("quantization_config", {}).get("quant_method") != "fp8":
+    if not staging and config.get("quantization_config", {}).get("quant_method") != "fp8":
         raise RuntimeError("The checkpoint must contain native FP8 quantization metadata")
-    metadata = ModelConfig(model=snapshot, model_impl="vllm", quantization="fp8", max_model_len=context)
+    metadata = ModelConfig(model=snapshot, model_impl="vllm", dtype="float16" if staging else "auto",
+                           quantization=None if staging else "fp8", max_model_len=context)
     implementation, _ = ModelRegistry.resolve_model_cls(config["architectures"], metadata)
     if pp > 1 and not supports_pp(implementation):
         raise RuntimeError("The installed model implementation lacks pipeline-parallel support")
@@ -46,16 +48,18 @@ def main():
     rank = int(os.environ["LOCAL_RANK"])
     world = int(os.environ["WORLD_SIZE"])
     requested = sys.argv[1].split(",")
-    snapshot, pp, context, utilization = sys.argv[2:]
+    snapshot, pp, context, utilization, profile = sys.argv[2:]
+    staging = profile == "tyrone-t4"
     cuda, visible = cuda_devices()
     expected = [device.split("-", 1)[1].lower() for device in requested]
     if len(visible) != world or set(visible) != set(expected):
         raise RuntimeError(f"CUDA enumerated {visible}, expected exactly {expected}")
 
-    nccl = ctypes.CDLL(os.getenv("VLLM_NCCL_SO_PATH", "libnccl.so.2"))
     version = ctypes.c_int()
-    if nccl.ncclGetVersion(ctypes.byref(version)):
-        raise RuntimeError("Cannot query the loaded NCCL library")
+    if not staging or world > 1:
+        nccl = ctypes.CDLL(os.getenv("VLLM_NCCL_SO_PATH", "libnccl.so.2"))
+        if nccl.ncclGetVersion(ctypes.byref(version)):
+            raise RuntimeError("Cannot query the loaded NCCL library")
     torch.cuda.set_device(rank)
     free, total = torch.cuda.mem_get_info(rank)
     gpu = torch.cuda.get_device_properties(rank)
@@ -68,7 +72,9 @@ def main():
     if any(device.startswith("MIG-") for device in requested) and world > 1:
         if cuda < 13000 or version.value < 23100 or os.getenv("NCCL_MNNVL_ENABLE") != "0":
             raise RuntimeError("Multi-rank MIG requires driver CUDA 13+, loaded NCCL 2.31+, and NCCL_MNNVL_ENABLE=0")
-    if gpu.major < 9:
+    if staging and (gpu.major, gpu.minor) < (7, 5):
+        raise RuntimeError(f"Rank {rank} is below the Turing FP16 capability floor")
+    if not staging and gpu.major < 9:
         raise RuntimeError(f"Rank {rank} does not support Hopper FP8 kernels")
     if free < total * float(utilization):
         raise RuntimeError(f"Rank {rank} has insufficient free VRAM for the configured utilization")
@@ -93,7 +99,7 @@ def main():
         finally:
             dist.destroy_process_group()
     if rank == 0:
-        check_architecture(snapshot, int(pp), int(context))
+        check_architecture(snapshot, int(pp), int(context), staging)
         print("GPU visibility, communication and vLLM model registration verified.", flush=True)
 
 

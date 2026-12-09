@@ -19,11 +19,33 @@ ROOT = Path(__file__).resolve().parent
 MODEL = "Qwen/Qwen3.8-27B-FP8"
 REVISION = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81"
 SNAPSHOT = f"models--Qwen--Qwen3.8-27B-FP8/snapshots/{REVISION}"
+PRODUCTION_IMAGE = "localhost/sahaya-vllm:0.28.0-nccl2.32.3"
+STAGING_PROFILE = "tyrone-t4"
+STAGING_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+STAGING_REVISION = "cdbee75f17c01a7cc42f958dc650907174af0554"
+STAGING_IMAGE = (
+    "docker.io/vllm/vllm-openai:v0.28.0-cu129"
+    "@sha256:50509e700235cea487715cedeb501d20a1cd15fa6a54ce93688284bd0d96995d"
+)
 HAPROXY = "docker.io/library/haproxy:3.2.13-alpine@sha256:5314c30b9908c0edc608eb9ae99bb1c1a4fcb9e52cebbea8f5ec3df128fc7f04"
 REPLICA_LABEL = "org.sahaya.llm=replica"
 GATEWAY_LABEL = "org.sahaya.llm=gateway"
 UUID = inventory.UUID
 TOKEN = re.compile(r"[A-Za-z0-9_.-]{32,}")
+
+
+def is_staging(config):
+    return config.get("profile") == STAGING_PROFILE
+
+
+def model_name(config):
+    return STAGING_MODEL if is_staging(config) else MODEL
+
+
+def snapshot_path(config):
+    if is_staging(config):
+        return f"models--{STAGING_MODEL.replace('/', '--')}/snapshots/{STAGING_REVISION}"
+    return SNAPSHOT
 
 
 def validate(config):
@@ -33,9 +55,14 @@ def validate(config):
     ]:
         if type(config[key]) is not int or not minimum <= config[key] <= maximum:
             raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
+    staging = is_staging(config)
+    if config.get("profile", "production") not in ("production", STAGING_PROFILE):
+        raise ValueError("Unsupported serving profile")
     tp = config["tensor_parallel"]
-    # Attention heads and KV heads from the pinned checkpoint configuration.
-    if 24 % tp or (4 % tp and tp % 4):
+    if staging and (config["image"] != STAGING_IMAGE or config["pipeline_parallel"] != 1 or tp != 1 or config["max_context"] > 8192):
+        raise ValueError("Tyrone staging uses the pinned CUDA 12.9 image, one GPU per replica and up to 8192 context tokens")
+    # Attention head counts below apply to the pinned production checkpoint.
+    if not staging and (24 % tp or (4 % tp and tp % 4)):
         raise ValueError("Tensor parallelism must partition 24 attention heads and 4 KV heads")
     utilization = config["gpu_memory_utilization"]
     if type(utilization) not in (int, float) or not 0 < utilization <= 1:
@@ -44,7 +71,7 @@ def validate(config):
     if not address.is_loopback:
         if not any(address in ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
             raise ValueError("The gateway must bind to loopback or an explicit private IPv4 address")
-    if config["image"] != "localhost/sahaya-vllm:0.28.0-nccl2.32.3" and not re.fullmatch(
+    if config["image"] != PRODUCTION_IMAGE and not re.fullmatch(
         r"[A-Za-z0-9_./:-]+@sha256:[a-f0-9]{64}", config["image"]
     ):
         raise ValueError("Use the local image built by this stack or a digest-pinned vLLM image")
@@ -126,19 +153,23 @@ backend qwen
 
 
 def replica_args(config, replica):
-    return [
-        f"/weights/{SNAPSHOT}", "--served-model-name", MODEL,
+    args = [
+        f"/weights/{snapshot_path(config)}", "--served-model-name", model_name(config),
         "--host", "0.0.0.0", "--port", str(replica["port"]),
         "--pipeline-parallel-size", str(config["pipeline_parallel"]),
         "--tensor-parallel-size", str(config["tensor_parallel"]),
         "--distributed-executor-backend", "mp", "--model-impl", "vllm", "--disable-custom-all-reduce",
-        "--quantization", "fp8", "--cpu-offload-gb", "0",
+        "--cpu-offload-gb", "0",
         "--max-model-len", str(config["max_context"]),
         "--max-num-seqs", str(config["max_concurrent"]),
         "--gpu-memory-utilization", str(config["gpu_memory_utilization"]),
-        "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
-        "--default-chat-template-kwargs", '{"enable_thinking":false}',
+        "--enable-auto-tool-choice",
     ]
+    if is_staging(config):
+        return args + ["--dtype", "float16", "--attention-backend", "TRITON_ATTN",
+                       "--enforce-eager", "--tool-call-parser", "hermes"]
+    return args + ["--quantization", "fp8", "--reasoning-parser", "qwen3", "--tool-call-parser", "qwen3_coder",
+                   "--default-chat-template-kwargs", '{"enable_thinking":false}']
 
 
 # Reports intentionally contain fixed messages and structured runtime facts.
@@ -213,9 +244,9 @@ def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
                 "--volume", f"{ROOT / 'gpu-probe.py'}:/gpu-probe.py:ro,z",
                 "--entrypoint", "python3", image,
                 "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={ranks}",
-                "/gpu-probe.py", ",".join(replica["devices"]), f"/weights/{SNAPSHOT}",
+                "/gpu-probe.py", ",".join(replica["devices"]), f"/weights/{snapshot_path(config)}",
                 str(config["pipeline_parallel"]), str(config["max_context"]),
-                str(config["gpu_memory_utilization"]), timeout=150, capture_output=True,
+                str(config["gpu_memory_utilization"]), config.get("profile", "production"), timeout=150, capture_output=True,
             )
             probe_report(result.stdout)
             print(json.dumps({"replica": index, "check": "cuda_nccl_pp", "result": "pass"}))
@@ -295,7 +326,13 @@ def main():
 
     try:
         if args.action == "build":
-            run("build", "-t", "localhost/sahaya-vllm:0.28.0-nccl2.32.3", str(ROOT))
+            config = json.loads(args.config.read_text()) if args.config.is_file() else {}
+            if is_staging(config):
+                if namespace == "sahaya":
+                    raise ValueError("Tyrone staging requires an isolated instance name")
+                run("pull", STAGING_IMAGE)
+            else:
+                run("build", "-t", PRODUCTION_IMAGE, str(ROOT))
             run("pull", HAPROXY)
             return
         if args.action == "stop":
@@ -310,6 +347,8 @@ def main():
             return
         config = json.loads(args.config.read_text())
         replicas = validate(config)
+        if is_staging(config) and namespace == "sahaya":
+            raise ValueError("Tyrone staging requires an isolated instance name")
         gateway = proxy_config(replicas, config["gateway_port"], namespace)
         if args.action == "config":
             print(gateway, end="")
@@ -330,8 +369,8 @@ def main():
         except subprocess.CalledProcessError:
             raise ValueError("The configured vLLM image is missing. Run stack.py build or load the pinned image before preflight.") from None
         cache = (args.config.parent / config["cache_dir"]).resolve()
-        if not (cache / SNAPSHOT / "model.safetensors.index.json").is_file():
-            raise ValueError("Download the pinned FP8 checkpoint to cache_dir before preflight")
+        if not (cache / snapshot_path(config) / "model.safetensors.index.json").is_file():
+            raise ValueError("Download the selected pinned checkpoint before preflight")
         weights = [
             "--volume", f"{cache}:/weights:ro,z",
             "-e", "HF_HUB_OFFLINE=1", "-e", "TRANSFORMERS_OFFLINE=1",

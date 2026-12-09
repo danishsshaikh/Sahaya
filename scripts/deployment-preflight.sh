@@ -260,8 +260,13 @@ elif [[ "$llm_mode" == gateway ]]; then
   gateway_model=$(env_value OPENAI_MODELS)
   if [[ -z "$gateway_model" || $(env_value DEFAULT_MODEL) != "openai:$gateway_model" ]]; then
     fail 'Set one gateway model and use the matching DEFAULT_MODEL=openai:<model>.'
-  elif [[ $(env_value SAHAYA_JOIN_LLM_NETWORK) == true && "$gateway_model" != 'Qwen/Qwen3.8-27B-FP8' ]]; then
-    fail 'The bundled production gateway serves Qwen/Qwen3.8-27B-FP8.'
+  elif [[ $(env_value SAHAYA_JOIN_LLM_NETWORK) == true ]]; then
+    case "$(env_value SAHAYA_LLM_PROFILE production):$gateway_model" in
+      production:Qwen/Qwen3.8-27B-FP8) ;;
+      tyrone-t4:Qwen/Qwen3-4B-Instruct-2507)
+        [[ "$instance" != sahaya ]] || fail 'The Tyrone profile requires an isolated deployment instance.' ;;
+      *) fail 'The configured local gateway model does not match the pinned serving profile.' ;;
+    esac
   fi
 elif [[ "$llm_mode" != legacy ]]; then
   fail 'SAHAYA_LLM_MODE must be gateway or legacy.'

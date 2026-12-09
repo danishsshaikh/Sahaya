@@ -33,11 +33,15 @@ class Model:
 
     @property
     def snapshot(self):
-        return self.location / stack.SNAPSHOT if self.target == "hf" else self.location
+        if self.target == "hf":
+            return self.location / f"models--{self.repo.replace('/', '--')}/snapshots/{self.revision}"
+        return self.location
 
 
 MODELS = {
     "llm": Model(stack.MODEL, stack.REVISION, "hf", ("config.json", "model.safetensors.index.json")),
+    "llm-tyrone": Model(stack.STAGING_MODEL, stack.STAGING_REVISION, "hf",
+                        ("config.json", "model.safetensors.index.json")),
     "ming": Model("inclusionAI/Ming-3.0-tts-0.5b", "ffd36ab5764c39c7e5565dfed66a3aeeced58ab9",
                   "ming3-tts", ("config.json", "campplus.onnx", "model.safetensors", "tokenizer_config.json"),
                   ("inclusionAI/Ming-3.0-tts.git", "c88c023ea6ccc08fd1e7a1d289cb6246c21deff1")),
@@ -53,7 +57,7 @@ MODELS = {
 
 def selected(site, config):
     return [name for name, enabled in (
-        ("llm", config.get("managed_llm", True)),
+        ("llm-tyrone" if stack.is_staging(config) else "llm", config.get("managed_llm", True)),
         ("ming", site.get("SAHAYA_LOCAL_MING", "true") == "true"),
         ("qwen", site.get("SAHAYA_LOCAL_QWEN", "true") == "true"),
         ("enhance", site.get("SAHAYA_WITH_ENHANCEMENT") == "true"),

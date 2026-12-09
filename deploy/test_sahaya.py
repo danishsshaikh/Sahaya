@@ -55,12 +55,13 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
         target.write_text("#!/bin/sh\n" + body)
         target.chmod(0o700)
 
-    def set_inventory(self, mig=True, aliases=True, slots=4):
+    def set_inventory(self, mig=True, aliases=True, slots=4, capability="9.0"):
         parents = [device(100 + index, "GPU") for index in range(2)]
         cards, stats, cdi = [], [], []
         for index, uuid in enumerate(parents):
             cards.append(f"GPU {index}: NVIDIA H200 (UUID: {uuid})")
-            stats.append(f"{uuid}, {81920 if index == 0 else 49152}, {65536 if index == 0 else 43008}, 9.0")
+            total, free = (15360, 14904) if capability == "7.5" else (81920, 65536)
+            stats.append(f"{uuid}, {total}, {free}, {capability}")
             cdi.append(f"nvidia.com/gpu={index}" if aliases else f"nvidia.com/gpu={uuid}")
             if mig:
                 for slice_index in range(slots // 2):
@@ -130,6 +131,18 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
         self.assertEqual(config["shared_devices"], [device(100, "GPU")])
         self.assertEqual(config["reserved_devices"], [device(100, "GPU"), device(101, "GPU")])
         self.assertEqual(self.read_settings()["RESEMBLE_ENHANCE_DEVICE"], "cpu")
+
+    def test_t4_staging_uses_one_gpu_and_separate_loopback_ports(self):
+        self.set_inventory(mig=False, capability="7.5")
+        answers = ["", "", "", "", "", "18001", "2", "s", "s", "s", "13001", "example.edu", "y"]
+        self.execute(answers, "--instance", "sahaya-tyrone-stage", "--profile", "tyrone-t4")
+        site = self.read_settings()
+        self.assertEqual(site["OPENAI_BASE_URL"], "http://sahaya-tyrone-stage-llm-gateway:18001/v1")
+        self.assertEqual(site["OPENAI_MODELS"], cli.stack.STAGING_MODEL)
+        self.assertEqual(site["SAHAYA_HTTP_PORT"], "13001")
+        config = json.loads(self.replicas.read_text())
+        self.assertEqual(config["replicas"][0]["devices"], [device(101, "GPU")])
+        self.assertEqual(cli.assets.selected(site, config), ["llm-tyrone"])
 
     def test_sharing_over_budget_and_cancellation_leave_configuration_absent(self):
         self.set_inventory(mig=False)

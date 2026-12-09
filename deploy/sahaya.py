@@ -69,7 +69,7 @@ def number(prompt, default, low, high, cast=int):
         print(f"Enter a value from {low} to {high}.")
 
 
-def choose_device(devices, role, previous, assigned, rank=False, siblings=()):
+def choose_device(devices, role, previous, assigned, rank=False, siblings=(), capability_floor=9):
     eligible = {}
     for index, device in enumerate(devices.values(), 1):
         if device.aliases and device.access != "denied by NVML":
@@ -85,8 +85,8 @@ def choose_device(devices, role, previous, assigned, rank=False, siblings=()):
         if not device:
             print("Select a numbered device with a CDI name and user access.")
             continue
-        if rank and device.capability and float(device.capability) < 9:
-            print("The production FP8 backend requires Hopper-class or newer GPUs. Use a separate staging endpoint on this host.")
+        if rank and device.capability and float(device.capability) < capability_floor:
+            print(f"This profile requires CUDA compute capability {capability_floor} or newer.")
             continue
         if rank and device.uuid in assigned:
             print("That device is already assigned to a vLLM rank.")
@@ -125,7 +125,10 @@ def configure_allocations(config, site, devices, instance, engine):
     edits = {}
     assigned = {}
     old_replicas = config["replicas"]
-    remote = input("LLM: [l]ocal production FP8 or [r]emote OpenAI-compatible endpoint? "
+    staging = stack.is_staging(config)
+    capability_floor = 7.5 if staging else 9
+    label = "Tyrone FP16" if staging else "production FP8"
+    remote = input(f"LLM: [l]ocal {label} or [r]emote OpenAI-compatible endpoint? "
                    + ("[r]: " if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" else "[l]: ")).strip().lower()
     remote = remote or ("r" if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" else "l")
     if remote not in ("l", "r"):
@@ -141,12 +144,12 @@ def configure_allocations(config, site, devices, instance, engine):
                      DEFAULT_MODEL=f"openai:{model}")
     else:
         if not any(item.aliases and item.access != "denied by NVML" and
-                   (not item.capability or float(item.capability) >= 9) for item in devices.values()):
-            raise SetupError("No selectable GPU was found for FP8. Check CDI and GPU permissions or rerun setup with a remote endpoint.")
+                   (not item.capability or float(item.capability) >= capability_floor) for item in devices.values()):
+            raise SetupError(f"No selectable GPU was found for {label}. Check CDI and GPU permissions or use a remote endpoint.")
         count = number("LLM replicas", len(old_replicas), 1, 32)
-        pp = number("Pipeline parallel size", config["pipeline_parallel"], 1, 64)
-        tp = number("Tensor parallel size", config["tensor_parallel"], 1, 64)
-        context = number("Context length", config["max_context"], 1, 262144)
+        pp = 1 if staging else number("Pipeline parallel size", config["pipeline_parallel"], 1, 64)
+        tp = 1 if staging else number("Tensor parallel size", config["tensor_parallel"], 1, 64)
+        context = number("Context length", config["max_context"], 1, 8192 if staging else 262144)
         concurrency = number("Concurrent sequences per replica", config["max_concurrent"], 1, 1024)
         utilization = number("vLLM GPU memory utilization per device", config["gpu_memory_utilization"], 0.01, 1, float)
         if pp * tp * count > sum(bool(item.aliases) and item.access != "denied by NVML" for item in devices.values()):
@@ -159,7 +162,7 @@ def configure_allocations(config, site, devices, instance, engine):
             chosen = []
             for rank in range(pp * tp):
                 device = choose_device(devices, f"Replica {replica + 1}, LLM rank {rank + 1}",
-                                       previous[rank] if rank < len(previous) else None, assigned, True, chosen)
+                                       previous[rank] if rank < len(previous) else None, assigned, True, chosen, capability_floor)
                 chosen.append(device)
                 assigned[device.uuid] = device
                 llm_devices.add(device.uuid)
@@ -170,7 +173,7 @@ def configure_allocations(config, site, devices, instance, engine):
         config.update(replicas=replicas, gateway_port=port, pipeline_parallel=pp, tensor_parallel=tp,
                       max_context=context, max_concurrent=concurrency, gpu_memory_utilization=utilization)
         edits.update(SAHAYA_JOIN_LLM_NETWORK="true", OPENAI_BASE_URL=f"http://{instance}-llm-gateway:{port}/v1",
-                     OPENAI_MODELS=stack.MODEL, DEFAULT_MODEL=f"openai:{stack.MODEL}")
+                     OPENAI_MODELS=stack.model_name(config), DEFAULT_MODEL=f"openai:{stack.model_name(config)}")
     config["managed_llm"] = remote == "l"
     services, estimates = {}, {}
     for index, (role, podman, docker) in enumerate(TTS_DEVICES):
@@ -214,10 +217,15 @@ def configure_allocations(config, site, devices, instance, engine):
     config.update(reserved_devices=list(dict.fromkeys(services.values())), shared_devices=sorted(sharing),
                   service_memory_mib=estimates, cdi_devices={uuid: item.aliases[0] for uuid, item in assigned.items()})
     edits.update(SAHAYA_LLM_MODE="gateway", SAHAYA_INSTANCE=instance,
+                 SAHAYA_LLM_PROFILE=config.get("profile", "production"),
                  SAHAYA_HTTP_PORT=str(number("Sahaya host port (loopback)", int(site.get("SAHAYA_HTTP_PORT", 13000 if instance != "sahaya" else 3000)), 1024, 65535)),
                  SAHAYA_WITH_VIDEO=site.get("SAHAYA_WITH_VIDEO", "true"))
     if remote == "l" and int(edits["SAHAYA_HTTP_PORT"]) == config["gateway_port"]:
         raise SetupError("Sahaya and its gateway require different host ports.")
+    ports = [edits["SAHAYA_HTTP_PORT"]]
+    if remote == "l":
+        ports.append(config["gateway_port"])
+    installer.check_host_ports(ports)
     print(f"Deployment {instance} ({engine})")
     if remote == "l":
         for index, replica in enumerate(config["replicas"], 1):
@@ -294,7 +302,7 @@ def validate_setup(config, site, devices, token, check_budget=True):
         stack.validate(config)
         if token != site.get("OPENAI_API_KEY") or not stack.TOKEN.fullmatch(token or ""):
             raise SetupError("The gateway credentials differ. Run setup --rotate-credentials.")
-        if model != stack.MODEL or site.get("OPENAI_BASE_URL") != f"http://{instance}-llm-gateway:{config['gateway_port']}/v1":
+        if model != stack.model_name(config) or site.get("OPENAI_BASE_URL") != f"http://{instance}-llm-gateway:{config['gateway_port']}/v1":
             raise SetupError("The app endpoint does not match the configured local production gateway.")
     llm = {uuid for replica in config["replicas"] for uuid in replica["devices"]} if local else set()
     budgets = {}
@@ -320,13 +328,21 @@ def validate_setup(config, site, devices, token, check_budget=True):
             cards = [devices.get(uuid.lower()) for uuid in replica["devices"]]
             if all(item and item.total is not None for item in cards):
                 planned = sum(item.total * config["gpu_memory_utilization"] for item in cards)
-                print(f"Replica {index}: ~{planned / 1024:.1f} GiB configured GPU budget. The pinned snapshot is ~28.8 GiB on disk, before runtime and KV-cache overhead.")
-                if planned < 27_000_000_000 / 2**20:
-                    raise SetupError("The planned GPU budget is below a first-pass estimate for this FP8 checkpoint. Add capacity or use an independent endpoint; precision and offload stay fixed.")
+                staging = stack.is_staging(config)
+                bytes_on_disk = 8_061_000_000 if staging else 30_890_041_705
+                min_estimate = 8_000_000_000 if staging else 27_000_000_000
+                print(f"Replica {index}: ~{planned / 1024:.1f} GiB configured GPU budget. The pinned snapshot is ~{bytes_on_disk / 2**30:.1f} GiB on disk, before runtime and KV-cache overhead.")
+                if planned < min_estimate / 2**20:
+                    raise SetupError("The planned GPU budget is below a first-pass checkpoint estimate. Add capacity or use an independent endpoint; precision and offload stay fixed.")
     for uuid in sorted(combined):
         item = devices[uuid.lower()]
-        if uuid in llm and item.capability and float(item.capability) < 9:
-            raise SetupError("The local production FP8 profile requires Hopper-class or newer hardware.")
+        minimum = 7.5 if stack.is_staging(config) else 9
+        if uuid in llm and item.capability and float(item.capability) < minimum:
+            raise SetupError(f"The selected local serving profile requires CUDA compute capability {minimum}.")
+        if uuid in llm and check_budget and item.total is not None and item.free is not None:
+            required = math.ceil(item.total * config["gpu_memory_utilization"])
+            if item.free < required:
+                raise SetupError(f"{uuid} has {item.free} MiB free. The configured vLLM budget requires {required} MiB.")
         workers = budgets.get(uuid, [])
         if len(workers) + (uuid in llm) > 1:
             if uuid not in config.get("shared_devices", []) or any(not isinstance(cost, int) or cost <= 0 for _, cost in workers):
@@ -371,7 +387,7 @@ def publish_config(directory, outputs):
         raise
 
 
-def setup(reconfigure, rotate, engine, instance, runtime, keep_groups):
+def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=None):
     os.umask(0o077)
     installer.check_utilities("git", "curl", "bash", "grep", "sed", "awk", "tar")
     installer.host_resources()
@@ -381,10 +397,10 @@ def setup(reconfigure, rotate, engine, instance, runtime, keep_groups):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SetupError("Setup is already running in this checkout.") from None
-        setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups)
+        setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile)
 
 
-def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups):
+def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile):
     site_text = read_config_file(SITE)
     env_text = read_config_file(ENV)
     replica_text = read_config_file(REPLICAS)
@@ -411,6 +427,20 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups):
     if keep_groups and engine_runtime != "crun":
         raise SetupError("Supplementary groups require crun. Select a compatible runtime or ask the administrator for direct device access.")
     config = json.loads(replica_text if replica_text is not None else (stack.ROOT / "replicas.example.json").read_text())
+    existing_profile = config.get("profile", "production")
+    if profile and profile != existing_profile:
+        if replica_text is not None and not reconfigure:
+            raise SetupError("Use setup --reconfigure to switch serving profiles.")
+        if profile == stack.STAGING_PROFILE:
+            config.update(profile=profile, image=stack.STAGING_IMAGE, pipeline_parallel=1,
+                          tensor_parallel=1, max_context=8192, max_concurrent=2, gpu_memory_utilization=0.80)
+        else:
+            template = json.loads((stack.ROOT / "replicas.example.json").read_text())
+            for key in ("image", "pipeline_parallel", "tensor_parallel", "max_context", "max_concurrent", "gpu_memory_utilization"):
+                config[key] = template[key]
+            config["profile"] = "production"
+    if stack.is_staging(config) and instance == "sahaya":
+        raise SetupError("Use a separate staging instance name with --profile tyrone-t4.")
     if config.get("token_file") != "./gateway-token":
         raise SetupError("The existing token path uses manual configuration. See the administrator guide.")
     configure = reconfigure or replica_text is None or site_text is None
@@ -485,7 +515,7 @@ def load_deployment(args, prepare=False):
     if not ENV.is_file() or not REPLICAS.is_file():
         if not prepare or not confirm("Deployment configuration is missing. Run setup now?"):
             raise SetupError("Run deploy/sahaya setup before operating this deployment.")
-        setup(False, False, args.engine or "podman", args.instance, args.oci_runtime, args.keep_groups)
+        setup(False, False, args.engine or "podman", args.instance, args.oci_runtime, args.keep_groups, args.profile)
     return parse_env(read_config_file(ENV)), json.loads(read_config_file(REPLICAS))
 
 
@@ -576,7 +606,8 @@ def operate(action, engine, site, config):
         acceptance = [sys.executable, stack.ROOT / "acceptance.py"]
         if local_llm:
             run(*curl, f"http://127.0.0.1:{config['gateway_port']}/health")
-            acceptance += ["--base-url", f"http://127.0.0.1:{config['gateway_port']}/v1", "--token-file", TOKEN]
+            acceptance += ["--base-url", f"http://127.0.0.1:{config['gateway_port']}/v1", "--token-file", TOKEN,
+                           "--model", stack.model_name(config)]
         else:
             acceptance += ["--base-url", site["OPENAI_BASE_URL"], "--model", site["OPENAI_MODELS"]]
         if engine == "podman":
@@ -610,6 +641,7 @@ def main():
     parser = argparse.ArgumentParser(prog="deploy/sahaya", description=__doc__)
     parser.add_argument("action", choices=["inspect", "install", "setup", "download", "build", "start", "status", "verify", "stop"])
     parser.add_argument("--engine", choices=["podman", "docker"], help="Container engine, normally selected during setup")
+    parser.add_argument("--profile", choices=["production", stack.STAGING_PROFILE], help="Select a pinned local serving profile")
     parser.add_argument("--instance", help="Isolate a new deployment with this container/network name prefix")
     parser.add_argument("--oci-runtime", help="Configure an installed Podman OCI runtime")
     parser.add_argument("--keep-groups", action="store_true", help="Preserve administrator-approved supplementary GPU groups with crun")
@@ -617,19 +649,20 @@ def main():
     parser.add_argument("--rotate-credentials", action="store_true", help="Replace gateway and session credentials")
     args = parser.parse_args()
     if args.action not in ("inspect", "setup", "install") and any((
-        args.instance, args.oci_runtime, args.keep_groups, args.reconfigure, args.rotate_credentials,
+        args.instance, args.oci_runtime, args.keep_groups, args.reconfigure, args.rotate_credentials, args.profile,
     )):
         parser.error("Instance, runtime and reconfiguration options apply to setup or install.")
     try:
         if args.action == "inspect":
             installer.host_resources()
+            installer.host_tools(args.engine or "podman", args.oci_runtime)
             device_list()
             return 0
         if args.action in ("setup", "install"):
             os.umask(0o077)
             existing = parse_env(read_config_file(SITE)) if SITE.is_file() else {}
             engine = args.engine or existing.get("SAHAYA_DEPLOY_ENGINE", "podman")
-            setup(args.reconfigure, args.rotate_credentials, engine, args.instance, args.oci_runtime, args.keep_groups)
+            setup(args.reconfigure, args.rotate_credentials, engine, args.instance, args.oci_runtime, args.keep_groups, args.profile)
             if args.action == "setup":
                 site, config = load_deployment(args)
                 if assets.pending(site, config):

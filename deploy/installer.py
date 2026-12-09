@@ -161,3 +161,31 @@ def host_resources():
     print(f"Host: {os.cpu_count() or 'unknown'} logical CPUs, RAM {memory}, {free} GiB free on the checkout filesystem.")
     if not os.access(ROOT, os.W_OK | os.X_OK):
         raise SetupError("The deployment checkout must be writable by this account.")
+
+
+def host_tools(engine, runtime=""):
+    print(f"Python {platform.python_version()} ({sys.executable})")
+    probes = [
+        ("git", "--version"), ("curl", "--version"), ("node", "--version"),
+        ("nvidia-ctk", "--version"), (engine, "--version"),
+    ]
+    for command in probes:
+        result = output(*command)
+        print(result.splitlines()[0] if result else f"{command[0]}: unavailable")
+    if engine == "podman":
+        command = ("podman", "--runtime", runtime) if runtime else ("podman",)
+        result = output(*command, "info", "--format",
+                        "rootless={{.Host.Security.Rootless}} cgroups={{.Host.CgroupsVersion}} controllers={{.Host.CgroupControllers}} runtime={{.Host.OCIRuntime.Name}} storage={{.Store.GraphRoot}}")
+        print(result or "Podman host details unavailable.")
+
+
+def check_host_ports(ports):
+    listening = output("ss", "-H", "-ltn").splitlines()
+    occupied = set()
+    for entry in listening:
+        fields = entry.split()
+        if len(fields) > 3 and ":" in fields[3]:
+            occupied.add(fields[3].rsplit(":", 1)[-1])
+    conflicts = sorted(set(map(str, ports)) & occupied)
+    if conflicts:
+        raise SetupError("Listening host ports already in use: " + ", ".join(conflicts) + ". Choose unused ports.")
