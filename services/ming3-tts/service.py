@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
@@ -352,10 +353,15 @@ def synthesize(req: SynthesizeRequest) -> Response:
                 speaker_embedding=embedding,
             )
         )
-        audio = output_path.read_bytes()
-        if not audio:
-            raise RuntimeError("Ming returned empty audio")
-        sf.info(output_path)
+        # Upstream torchaudio writes float WAVs, while the app expects PCM WAV.
+        with sf.SoundFile(output_path) as generated:
+            if generated.frames == 0:
+                raise RuntimeError("Ming returned empty audio")
+            audio = io.BytesIO()
+            sf.write(
+                audio, generated.read(dtype="float32"), generated.samplerate,
+                format="WAV", subtype="PCM_16",
+            )
         elapsed_ms = round((time.monotonic() - started) * 1000)
         log.info(
             "Ming preview generated profileId=%s conditioningMode=%s "
@@ -368,7 +374,7 @@ def synthesize(req: SynthesizeRequest) -> Response:
             request_id,
         )
         return Response(
-            content=audio,
+            content=audio.getvalue(),
             media_type="audio/wav",
             headers={
                 "X-Request-Id": request_id,
