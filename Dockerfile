@@ -170,7 +170,7 @@ RUN if [ -n "$ALPINE_MIRROR" ]; then \
       cp /etc/apk/repositories /tmp/apk.repositories; \
       sed -i "s|dl-cdn.alpinelinux.org|$ALPINE_MIRROR|g" /etc/apk/repositories; \
     fi && \
-    apk add --no-cache libc6-compat cairo pango jpeg giflib librsvg && \
+    apk add --no-cache libc6-compat cairo pango jpeg giflib librsvg ffmpeg && \
     if [ -n "$ALPINE_MIRROR" ]; then \
       mv /tmp/apk.repositories /etc/apk/repositories; \
     fi
