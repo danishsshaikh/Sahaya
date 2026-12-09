@@ -172,6 +172,8 @@ Use private TLS proxies that restrict ingress to the app host. For a remote LLM 
 set `gateway_bind` in its replica configuration to a private IPv4 address. On the app host,
 set `OPENAI_BASE_URL` to the proxy's `/v1` URL, supply the matching bearer token, and omit
 `SAHAYA_JOIN_LLM_NETWORK`. With Docker, also omit `docker-compose.llm.yml`.
+If the verification command runs on a host that cannot resolve the app container's gateway name,
+set `SAHAYA_LLM_VERIFY_URL` to a trusted host-accessible URL for that same gateway.
 
 To deploy TTS and MP4 rendering on a dedicated service host, configure its GPU allocations,
 model files, and `SAHAYA_WITH_VIDEO=true`, then run:

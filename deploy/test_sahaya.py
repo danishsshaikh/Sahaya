@@ -230,6 +230,22 @@ class Validation(unittest.TestCase):
         self.assertFalse(cli.owns_name("sahaya-manim-publisher", "sahaya"))
         self.assertFalse(cli.owns_name("stage-other-app", "stage"))
 
+    def test_verify_uses_host_accessible_gateway_url(self):
+        settings = {
+            "OPENAI_BASE_URL": "http://container-only:18001/v1",
+            "SAHAYA_LLM_VERIFY_URL": "http://127.0.0.1:18001/v1",
+            "OPENAI_MODELS": "staging-model",
+            "OPENAI_API_KEY": "fixture-key",
+            "SAHAYA_LOCAL_MING": "false",
+            "SAHAYA_LOCAL_QWEN": "false",
+            "SAHAYA_WITH_VIDEO": "false",
+        }
+        with patch.object(cli, "run") as run:
+            cli.operate("verify", "podman", settings, {"managed_llm": False})
+        command = run.call_args.args
+        self.assertIn(settings["SAHAYA_LLM_VERIFY_URL"], command)
+        self.assertNotIn(settings["OPENAI_API_KEY"], command)
+
     def test_missing_host_utility_and_declined_node_install(self):
         with patch.object(cli.installer, "output", return_value=""):
             with self.assertRaisesRegex(cli.SetupError, "sudo apt-get install -- curl"):

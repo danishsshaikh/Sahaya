@@ -622,7 +622,8 @@ def operate(action, engine, site, config):
             acceptance += ["--base-url", f"http://127.0.0.1:{config['gateway_port']}/v1", "--token-file", TOKEN,
                            "--model", stack.model_name(config)]
         else:
-            acceptance += ["--base-url", site["OPENAI_BASE_URL"], "--model", site["OPENAI_MODELS"]]
+            acceptance += ["--base-url", site.get("SAHAYA_LLM_VERIFY_URL") or site["OPENAI_BASE_URL"],
+                           "--model", site["OPENAI_MODELS"]]
         if engine == "podman":
             for key, name in (("SAHAYA_LOCAL_MING", "ming3-tts"), ("SAHAYA_LOCAL_QWEN", "qwen3-tts"), ("SAHAYA_WITH_VIDEO", "render")):
                 if site.get(key, "true") == "true":
