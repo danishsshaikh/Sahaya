@@ -106,7 +106,9 @@ def hf_python():
     probe = "import huggingface_hub as h; print(h.__version__)"
     if output(python, "-c", probe) == HF_VERSION and output(script, "download", "--help"):
         return python
-    if not importlib.util.find_spec("venv") and not shutil.which("uv"):
+    local_uv = TOOLS / "uv"
+    uv = str(local_uv) if os.access(local_uv, os.X_OK) else shutil.which("uv")
+    if not importlib.util.find_spec("venv") and not uv:
         versioned = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
         raise SetupError(f"Python venv support is missing. Ask the administrator to run: sudo apt-get install {versioned}, or make an account-local uv available.")
     system_hf = output("hf", "version")
@@ -115,11 +117,12 @@ def hf_python():
     if not confirm(f"Install huggingface_hub {HF_VERSION} in .models/tools/hf?"):
         raise SetupError("Hugging Face installation declined.")
     TOOLS.mkdir(parents=True, exist_ok=True)
-    if not python.exists() and not output(sys.executable, "-m", "venv", "--help"):
+    if not uv and not python.exists() and not output(sys.executable, "-m", "venv", "--help"):
         raise SetupError("Python venv is unavailable for this interpreter.")
-    if shutil.which("uv"):
-        run("uv", "venv", "--allow-existing", "--python", sys.executable, venv)
-        run("uv", "pip", "install", "--python", python, *HF_REQUIREMENTS)
+    if uv:
+        uv_env = {**os.environ, "UV_CACHE_DIR": str(TOOLS / "uv-cache")}
+        run(uv, "venv", "--allow-existing", "--python", sys.executable, venv, env=uv_env)
+        run(uv, "pip", "install", "--python", python, *HF_REQUIREMENTS, env=uv_env)
     else:
         if not output(python, "-m", "pip", "--version"):
             result = run(sys.executable, "-m", "venv", venv, check=False, capture_output=True)

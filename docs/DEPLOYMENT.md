@@ -5,7 +5,7 @@ Use a dedicated account and checkout on a Linux x86-64 host.
 ## 1. Host requirements
 
 - Rootless Podman 4.4+ with cgroup v2 and subordinate UID/GID mappings. Quadlet requires Podman 5.2+ and a systemd user manager. For Docker, see section 7.
-- Git, a supported Python 3.10+ interpreter, and registry access. Setup checks host tools and can install a compatible Node.js runtime and Hugging Face client into the checkout. An existing `uv` can bootstrap a private Python. Container builds install their own package managers.
+- Git and registry access. Setup checks host tools and can install a private Python 3.11, Node.js runtime, and Hugging Face client into the checkout. Python bootstrap also needs curl, tar, and sha256sum. Container builds install their own package managers.
 - For local GPU services, arrange explicit NVIDIA device allocations and an administrator-managed CDI configuration. Production Qwen3.8-27B FP8 requires Hopper-class or newer hardware. Multi-rank MIG additionally requires CUDA driver API 13.0+, distinct CUDA-visible instances, and NCCL 2.31+ with MNNVL disabled. The supplied image and launcher provide the NCCL settings.
 - Persistent application, model and container storage. The default renderer needs iptables inside its container network namespace and 8 GiB effective memory. See the [administrator guide](UNIVERSITY_DEPLOYMENT.md#gpu-topology-and-runtime-options) for its smaller profile.
 
