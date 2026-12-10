@@ -18,7 +18,7 @@ cd Sahaya
 deploy/sahaya install
 ```
 
-Choose your AI model, assign the services to your allocated devices or supported CPU modes, and enter the signup email domain. For Gemma, select an existing GGUF checkpoint or the offered download. The installer creates private credentials, selects the model runtime, and checks service readiness.
+Choose the GPU pool assigned to Sahaya by entering device numbers and ranges such as `1,3-5`. Use `all` only when every selectable device is assigned to Sahaya. Then choose the AI model, instance counts, device placements or supported CPU/remote modes, and the signup email domain. For local Qwen, select the pipeline size per instance. For Gemma, select an existing GGUF checkpoint or the offered download. Review the allocation summary and explicitly confirm any shared GPUs.
 
 Run the same command again to resume an interrupted installation. Every deployment command prints its private diagnostic log path. Logs normally live in `.models/logs`, with per-checkout user-state and temporary-directory fallbacks if needed.
 
@@ -40,7 +40,7 @@ deploy/sahaya restart
 deploy/sahaya stop
 ```
 
-Stopping preserves application data and downloaded models. Stop before running `deploy/sahaya setup --reconfigure` or `deploy/sahaya setup --rotate-credentials`. Keep generated credentials, deployment logs, and backups private.
+Stopping preserves application data and downloaded models. To change allocations or instance counts, stop first and run `deploy/sahaya install --reconfigure`. Existing credentials and verified model files are reused. If an existing model configuration is invalid or references unavailable devices, follow the recovery prompt. Keep generated credentials, deployment logs, and any backups in `.models/config-backups` private.
 
 For deployment acceptance, generate and edit a classroom. If enabled, enroll and switch teaching voices, generate narration, and play an exported MP4. Restart and confirm that the classroom and voice selections persist.
 
@@ -56,7 +56,7 @@ deploy/sahaya verify
 
 ## Docker alternative
 
-Use Docker Engine with NVIDIA Container Toolkit and device access configured, Compose 2.24+, and Buildx.
+Use Docker Engine with NVIDIA Container Toolkit and device access configured, Compose 2.24+, and Buildx. Multiple local Ming or Qwen TTS instances and multiple GPU enhancement workers require Compose 2.24.4+.
 
 ```bash
 deploy/sahaya install --engine docker

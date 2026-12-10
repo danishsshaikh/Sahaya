@@ -128,6 +128,8 @@ RUN pnpm build
 # Optional glibc app with the existing in-process enhancement worker.
 # Build the standalone application with APP_BASE_IMAGE=node:22.22.3-bookworm-slim.
 FROM docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel@sha256:0cf3402e946b7c384ba943ee05c90b4c5a4a05227923921f2b0918c011cfaf56 AS runner-enhance
+ARG NEXT_PUBLIC_ENABLE_VIDEO_EXPORT
+LABEL org.sahaya.voice-instances="1" org.sahaya.enhancement="true" org.sahaya.video-export="${NEXT_PUBLIC_ENABLE_VIDEO_EXPORT}"
 WORKDIR /app
 ENV NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000 \
     RESEMBLE_ENHANCE_PYTHON=/opt/conda/bin/python \
@@ -157,6 +159,8 @@ CMD ["node", "server.js"]
 
 # ---- Standard Alpine runner ----
 FROM node:22-alpine AS runner
+ARG NEXT_PUBLIC_ENABLE_VIDEO_EXPORT
+LABEL org.sahaya.voice-instances="1" org.sahaya.enhancement="false" org.sahaya.video-export="${NEXT_PUBLIC_ENABLE_VIDEO_EXPORT}"
 
 ARG ALPINE_MIRROR=""
 

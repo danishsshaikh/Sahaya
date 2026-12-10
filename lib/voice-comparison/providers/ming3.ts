@@ -1,5 +1,6 @@
 import { readWavMetadata } from '@/lib/voice-comparison/audio';
 import { getMing3TtsPreviewServiceConfig } from '@/lib/voice-cloning/config';
+import { localTtsEndpoints, selectLocalTtsInstance } from '@/lib/voice-cloning/local-tts-instance';
 import {
   TeachingVoiceError,
   TeachingVoiceProviderOperationError,
@@ -38,6 +39,8 @@ async function safeDetail(response: Response): Promise<string | undefined> {
 }
 
 export class Ming3TtsPreviewProvider {
+  private instance?: Promise<string>;
+
   constructor(private readonly config: Ming3Config = getMing3TtsPreviewServiceConfig()) {}
 
   private async request(
@@ -51,7 +54,11 @@ export class Ming3TtsPreviewProvider {
     signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(abort, this.config.timeoutMs);
     try {
-      const response = await fetch(`${this.config.baseUrl}${endpoint}`, {
+      this.instance ??= selectLocalTtsInstance(
+        localTtsEndpoints(process.env.SAHAYA_MING_ENDPOINTS, this.config.baseUrl),
+      );
+      const baseUrl = await this.instance;
+      const response = await fetch(`${baseUrl}${endpoint}`, {
         ...init,
         signal: controller.signal,
       });

@@ -70,7 +70,10 @@ export function getMing3TtsPreviewServiceConfig(): {
   return {
     baseUrl: (process.env.MING3_TTS_BASE_URL || 'http://127.0.0.1:8773').trim().replace(/\/$/, ''),
     timeoutMs: Math.floor(boundedNumber('MING3_TTS_TIMEOUT_MS', 300000, 1000, 900000)),
-    maxConcurrency: Math.floor(boundedNumber('MING3_TTS_MAX_CONCURRENCY', 1, 1, 2)),
+    maxConcurrency:
+      Number(process.env.SAHAYA_MING_COUNT) > 1
+        ? Math.floor(boundedNumber('SAHAYA_MING_COUNT', 1, 1, 32))
+        : Math.floor(boundedNumber('MING3_TTS_MAX_CONCURRENCY', 1, 1, 2)),
     conditioningMode: ming3TtsConditioningMode(),
   };
 }
@@ -93,6 +96,7 @@ export interface VoiceEnhancementConfig {
   pythonExecutable: string;
   workerPath: string;
   device: string;
+  devices?: string[];
   nfe: number;
   solver: 'midpoint' | 'rk4' | 'euler';
   denoiseStrength: number;
@@ -129,12 +133,20 @@ export function getVoiceEnhancementConfig(): VoiceEnhancementConfig {
     classroomEnabled: envFlag('VOICE_ENHANCEMENT_CLASSROOM_ENABLED', false),
     hindiEnabled: envFlag('VOICE_ENHANCEMENT_HINDI_ENABLED', false),
     timeoutMs: Math.floor(boundedNumber('VOICE_ENHANCEMENT_TIMEOUT_MS', 120000, 1000, 900000)),
-    maxConcurrency: Math.floor(boundedNumber('VOICE_ENHANCEMENT_MAX_CONCURRENCY', 1, 1, 4)),
+    maxConcurrency: Math.floor(
+      boundedNumber(
+        'VOICE_ENHANCEMENT_MAX_CONCURRENCY',
+        1,
+        1,
+        process.env.SAHAYA_VOICE_MANAGED === 'true' ? 32 : 4,
+      ),
+    ),
     pythonExecutable: process.env.RESEMBLE_ENHANCE_PYTHON?.trim() || 'python3',
     workerPath:
       process.env.RESEMBLE_ENHANCE_WORKER_PATH?.trim() ||
       path.join(process.cwd(), 'services', 'resemble-enhance', 'worker.py'),
     device: process.env.RESEMBLE_ENHANCE_DEVICE?.trim() || 'cuda',
+    devices: process.env.RESEMBLE_ENHANCE_DEVICES?.split(',').filter(Boolean),
     nfe: Math.floor(boundedNumber('RESEMBLE_ENHANCE_NFE', 32, 1, 128)),
     solver,
     denoiseStrength: boundedNumber('RESEMBLE_ENHANCE_DENOISE_STRENGTH', 0.1, 0, 1),

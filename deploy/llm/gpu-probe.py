@@ -99,7 +99,7 @@ def main():
         finally:
             dist.destroy_process_group()
     if rank == 0:
-        check_architecture(snapshot, int(pp), int(context), staging)
+        check_architecture(snapshot, int(pp), None if context == "model" else -1 if context == "auto" else int(context), staging)
         print("GPU visibility, communication and vLLM model registration verified.", flush=True)
 
 

@@ -37,6 +37,49 @@ afterEach(() => {
 });
 
 describe('Qwen3-TTS preview provider', () => {
+  it('keeps registration and synthesis on the same healthy worker and distributes new operations', async () => {
+    const endpoints = ['http://qwen.test', 'http://qwen-2.test', 'http://qwen-3.test'];
+    vi.stubEnv('SAHAYA_QWEN_ENDPOINTS', endpoints.join(','));
+    const profiles = new Set<string>();
+    const workers: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, options: RequestInit) => {
+        const url = new URL(input);
+        if (url.pathname === '/health') {
+          return Response.json({ ok: url.origin !== endpoints[0], modelLoaded: true });
+        }
+        const { profileId } = JSON.parse(String(options.body)) as { profileId: string };
+        if (url.pathname === '/profiles') {
+          workers.push(url.origin);
+          profiles.add(`${url.origin}/${profileId}`);
+          return Response.json({ providerReferenceId: profileId });
+        }
+        expect(profiles.has(`${url.origin}/${profileId}`)).toBe(true);
+        return new Response(responseBody(pcmWav([1])), {
+          headers: { 'content-type': 'audio/wav' },
+        });
+      }),
+    );
+    await Promise.all(
+      ['one', 'two', 'three'].map(async (profileId) => {
+        const provider = new Qwen3TtsVoiceCloningProvider();
+        await provider.createProfile({
+          profileId,
+          referenceAudioKey: '/private/reference.wav',
+          referenceText: 'Reference.',
+          language: 'en',
+        });
+        await provider.synthesize({
+          providerReferenceId: profileId,
+          text: 'Hello',
+          language: 'en',
+        });
+      }),
+    );
+    expect(new Set(workers)).toEqual(new Set(endpoints.slice(1)));
+  });
+
   it('registers the saved reference transcript and generates English WAV audio', async () => {
     vi.stubEnv('QWEN3_TTS_BASE_URL', 'http://127.0.0.1:8771');
     const fetchMock = vi

@@ -30,10 +30,22 @@ class StackValidation(unittest.TestCase):
         args = replica_args(self.config, replica)
         for flag, value in {
             "--served-model-name": MODEL, "--cpu-offload-gb": "0", "--quantization": "fp8",
-            "--pipeline-parallel-size": "4", "--tensor-parallel-size": "1",
-            "--max-model-len": "16384", "--gpu-memory-utilization": "0.9",
+            "--pipeline-parallel-size": "4", "--gpu-memory-utilization": "0.9",
         }.items():
             self.assertEqual(args[args.index(flag) + 1], value)
+        for flag in ("--tensor-parallel-size", "--max-model-len", "--max-num-seqs"):
+            self.assertNotIn(flag, args)
+
+    def test_explicit_vllm_overrides_survive(self):
+        self.config.update(tensor_parallel=2, pipeline_parallel=2, max_concurrent=2, max_context=16384)
+        for context in (16384, "auto", -1):
+            with self.subTest(context=context):
+                self.config["max_context"] = context
+                replica, = validate(self.config)
+                args = replica_args(self.config, replica)
+                for flag, value in {"--tensor-parallel-size": "2", "--max-num-seqs": "2",
+                                    "--max-model-len": str(context)}.items():
+                    self.assertEqual(args[args.index(flag) + 1], value)
 
     def test_tyrone_staging_uses_single_rank_fp16_and_its_own_snapshot(self):
         self.config.update(profile=STAGING_PROFILE, image=STAGING_IMAGE,
@@ -111,7 +123,7 @@ class StackValidation(unittest.TestCase):
             raise error
 
         with patch("stack.subprocess.run"), redirect_stdout(shared):
-            with self.assertRaisesRegex(ValueError, r"Replica 1.*\[vram\]") as caught:
+            with self.assertRaisesRegex(ValueError, r"LLM instance 1.*\[vram\]") as caught:
                 probe_replicas(
                     fail,
                     ["podman"], self.config["image"], validate(self.config), self.config, [], False,

@@ -37,7 +37,7 @@ export interface VoiceEnhancementWorker {
   close(reason?: string): void;
 }
 
-type WorkerFactory = () => VoiceEnhancementWorker;
+type WorkerFactory = (device: string) => VoiceEnhancementWorker;
 
 interface PendingPoolRequest {
   input: VoiceEnhancementInput;
@@ -48,6 +48,7 @@ interface PendingPoolRequest {
 interface WorkerSlot {
   worker?: VoiceEnhancementWorker;
   busy: boolean;
+  device: string;
 }
 
 function extensionForFormat(format: string): string {
@@ -262,9 +263,14 @@ export class ResembleEnhancePool {
 
   constructor(
     private readonly config: VoiceEnhancementConfig,
-    private readonly factory: WorkerFactory = () => new PersistentResembleEnhanceWorker(config),
+    private readonly factory: WorkerFactory = (device) =>
+      new PersistentResembleEnhanceWorker({ ...config, device }),
   ) {
-    this.slots = Array.from({ length: config.maxConcurrency }, () => ({ busy: false }));
+    this.slots = (
+      config.devices?.length
+        ? config.devices
+        : Array.from({ length: config.maxConcurrency }, () => config.device)
+    ).map((device) => ({ device, busy: false }));
   }
 
   enhance(input: VoiceEnhancementInput): Promise<VoiceEnhancementResult> {
@@ -301,7 +307,7 @@ export class ResembleEnhancePool {
         continue;
       }
       slot.busy = true;
-      slot.worker ??= this.factory();
+      slot.worker ??= this.factory(slot.device);
       slot.worker
         .enhance(next.input)
         .then(next.resolve, (error) => {

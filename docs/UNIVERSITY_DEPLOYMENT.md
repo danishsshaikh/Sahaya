@@ -139,7 +139,7 @@ after checking the live GPU, driver and allocation. Quadlet below manages the de
 
 Use `deploy/sahaya setup` for the single-host baseline. To configure services manually, start
 with `deploy/llm/replicas.example.json` and the [environment reference](../.env.example).
-In `deploy/llm/replicas.json`, use bare UUIDs for each replica's devices and put the same-host
+In `deploy/llm/replicas.json`, use bare UUIDs for each LLM instance's devices and put the same-host
 TTS and enhancement UUIDs in `reserved_devices`.
 
 In `.env.site`, set `PODMAN_MING_GPU_DEVICE`, `PODMAN_QWEN_GPU_DEVICE`, and
@@ -169,7 +169,7 @@ deployment checkout.
 ### Separate service hosts
 
 Use private TLS proxies that restrict ingress to the app host. For a remote LLM gateway,
-set `gateway_bind` in its replica configuration to a private IPv4 address. On the app host,
+set `gateway_bind` in its model configuration to a private IPv4 address. On the app host,
 set `OPENAI_BASE_URL` to the proxy's `/v1` URL, supply the matching bearer token, and omit
 `SAHAYA_JOIN_LLM_NETWORK`. With Docker, also omit `docker-compose.llm.yml`.
 If the verification command runs on a host that cannot resolve the app container's gateway name,
@@ -193,7 +193,7 @@ Verify worker read access to references and Ming write access to its speaker emb
 
 ### GPU topology and runtime options
 
-- For multiple vLLM replicas, give each replica a unique port and separate GPU or MIG UUIDs.
+- For manually configured vLLM instances, give each instance a unique port and separate GPU or MIG UUIDs.
   Run preflight for the full allocation. Check per-rank memory at warm-up and under concurrent
   inference. To verify failover, stop one backend during a staging stream and verify that a new
   request reaches a healthy backend. [NVIDIA MIG requirements](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/deployment-considerations.html).
@@ -203,10 +203,38 @@ Verify worker read access to references and Ming write access to its speaker emb
 - For screenshot-only rendering on a smaller host, set `RENDER_RESOURCE_PROFILE=low-memory`
   and `RENDER_SERVICE_MEMORY_LIMIT=4g`.
 
+### vLLM context and concurrency
+
+New local Qwen configurations use vLLM 0.28.0 defaults for tensor parallelism (1), model-derived
+context length, and scheduler capacity. Pipeline parallelism and the GPU memory utilization
+target remain explicit. Existing `tensor_parallel`, `max_context`, and `max_concurrent`
+overrides in `replicas.json` still apply. [vLLM 0.28.0 engine arguments](https://docs.vllm.ai/en/v0.28.0/configuration/engine_args/).
+
+If startup reports that the model's context exceeds available KV cache, assign more memory or
+explicitly select vLLM's auto-fit context. During a maintenance window:
+
+```bash
+deploy/sahaya stop
+deploy/sahaya install --reconfigure --max-model-len auto
+```
+
+Pass a supported token count to set a fixed context, or `--max-model-len model` to restore the
+model-derived context. When tuning a manual configuration, omitting `max_concurrent` restores
+vLLM's native scheduler. HAProxy sends new requests to the healthy instance with the fewest
+active connections. It keeps bounded request timeouts and has no configured per-instance
+request cap. The app's authoring-job limit, `OPENMAIC_AGENT_RUNTIME_MAX_CONCURRENT` (default 2),
+controls jobs in that worker, independent of direct gateway requests and vLLM batching.
+
+When scaling speech services, each Ming and Qwen TTS operation uses one healthy worker for its
+reference preparation and synthesis. Enrollment data stays in shared app storage. Each
+Resemble Enhance worker uses the assigned GPU inside the app container or a CPU worker slot.
+
 ## Optional automatic startup with Quadlet
 
 Complete the default Podman deployment first. Use an active systemd user manager and arrange
-user lingering with your administrator for startup before login. Run these commands from the
+user lingering with your administrator for startup before login. The existing Quadlet template
+supports one instance per speech service. Use `deploy/sahaya start` for multiple speech instances.
+Run these commands from the
 repository root during a maintenance window:
 
 ```bash
@@ -218,7 +246,7 @@ umask 077
 printf '%s\n' 'SAHAYA_WITH_VIDEO=true' > .env.renderer
 cat > ~/.config/systemd/user/sahaya-llm.service <<EOF_UNIT
 [Unit]
-Description=Sahaya model gateway and replicas
+Description=Sahaya model gateway and instances
 
 [Service]
 Type=oneshot

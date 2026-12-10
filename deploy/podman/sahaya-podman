@@ -19,6 +19,7 @@ Commands:
   preflight          Read-only host, environment, model, port and CDI checks
   gpu-check          Run nvidia-smi with each selected CDI device (image must exist)
   build              Build app and selected service images
+  app-build          Build only the application image
   models-build       Build selected TTS and renderer images without the app
   models-start       Start selected TTS and renderer services without the app
   start              Create networks/directories and start the selected mode
@@ -154,7 +155,7 @@ build_images() {
   require_podman
   [[ -f "$ENV_FILE" ]] || { printf 'Missing %s\n' "$ENV_FILE" >&2; exit 1; }
   load_podman_options
-  if [[ "$COMMAND" == build ]]; then
+  if [[ "$COMMAND" == build || "$COMMAND" == app-build ]]; then
     printf 'Build stage: Sahaya application\n'
     public_build_args
     if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true ]]; then
@@ -162,6 +163,7 @@ build_images() {
     fi
     podman_with_runtime build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} --tag "$APP_IMAGE" --file "$ROOT_DIR/Dockerfile" "$ROOT_DIR"
   fi
+  if [[ "$COMMAND" == app-build ]]; then return; fi
 
   if needs_ming; then
     printf 'Build stage: Ming voice service\n'
@@ -210,11 +212,26 @@ gpu_args() {
   fi
 }
 
+voice_suffix() {
+  if (( $2 == 1 )); then printf '%s' "$1"; else printf '%s-%s' "$1" "$2"; fi
+}
+
+voice_setting() {
+  local values
+  IFS=, read -ra values <<<"$(env_value "$1" "$3")"
+  printf '%s' "${values[$2-1]:-}"
+}
+
 run_ming() {
-  local model device placement
+  local model device placement index=${1:-1} name storage=:z embeddings=/app/data/voice-cloning/.ming3-speaker-embeddings
+  name=$(voice_suffix ming3-tts "$index")
   placement=$(env_value MING3_TTS_DEVICE cuda:0)
   model=$(resolve_path "$(env_value MING3_TTS_MODEL_DIR "$ROOT_DIR/.models/ming3-tts")")
-  device=$(env_value PODMAN_MING_GPU_DEVICE)
+  device=$(voice_setting PODMAN_MING_GPU_DEVICES "$index" "$(env_value PODMAN_MING_GPU_DEVICE)")
+  if (( $(env_value SAHAYA_MING_COUNT 1) > 1 )); then
+    storage=:ro,z
+    embeddings=/tmp/ming-embeddings
+  fi
   GPU_ARGS=()
   local cpu_env=()
   if [[ "$placement" == cpu ]]; then
@@ -222,19 +239,19 @@ run_ming() {
   else
     gpu_args "$device"
   fi
-  podman_with_runtime run --detach --pull=never --name "$INSTANCE-ming3-tts" --replace --restart=unless-stopped \
-    --network "$INFERENCE_NETWORK" --network-alias ming3-tts \
-    "${GPU_ARGS[@]}" --shm-size 2g \
+  podman_with_runtime run --detach --pull=never --name "$INSTANCE-$name" --replace --restart=unless-stopped \
+    --network "$INFERENCE_NETWORK" --network-alias "$name" \
+    ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} --shm-size 2g \
     --env HF_HOME=/cache/huggingface \
     --env MING3_TTS_HOST=0.0.0.0 --env MING3_TTS_PORT=8773 \
     --env MING3_TTS_REPOSITORY_DIR=/opt/ming3-tts \
     --env MING3_TTS_MODEL=/models/ming3-tts \
     --env MING3_TTS_REFERENCE_ROOT=/app/data/voice-cloning \
-    --env MING3_TTS_EMBEDDING_ROOT=/app/data/voice-cloning/.ming3-speaker-embeddings \
+    --env "MING3_TTS_EMBEDDING_ROOT=$embeddings" \
     --env "MING3_TTS_CONDITIONING_MODE=$(env_value MING3_TTS_CONDITIONING_MODE acoustic-reference)" \
-    --env "MING3_TTS_DEVICE=$placement" "${cpu_env[@]}" \
+    --env "MING3_TTS_DEVICE=$placement" ${cpu_env[@]+"${cpu_env[@]}"} \
     --volume "$model:/models/ming3-tts:ro" \
-    --volume "$DATA_DIR/app:/app/data:z" \
+    --volume "$DATA_DIR/app:/app/data$storage" \
     --volume "$DATA_DIR/cache/huggingface:/cache/huggingface:z" \
     --health-cmd "python -c \"import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8773/health'))['ok']\"" \
     --health-interval 20s --health-timeout 10s --health-retries 30 --health-start-period 180s \
@@ -242,18 +259,21 @@ run_ming() {
 }
 
 run_qwen() {
-  local model device
+  local model device fraction index=${1:-1} name
+  name=$(voice_suffix qwen3-tts "$index")
   model=$(resolve_path "$(env_value QWEN3_TTS_MODEL_DIR "$ROOT_DIR/.models/qwen3-tts")")
-  device=$(env_value PODMAN_QWEN_GPU_DEVICE)
+  device=$(voice_setting PODMAN_QWEN_GPU_DEVICES "$index" "$(env_value PODMAN_QWEN_GPU_DEVICE)")
+  fraction=$(voice_setting SAHAYA_QWEN_MEMORY_FRACTIONS "$index" "$(env_value QWEN3_TTS_GPU_MEMORY_FRACTION)")
+  [[ "$fraction" != unset ]] || fraction=
   gpu_args "$device"
-  podman_with_runtime run --detach --pull=never --name "$INSTANCE-qwen3-tts" --replace --restart=unless-stopped \
-    --network "$INFERENCE_NETWORK" --network-alias qwen3-tts \
+  podman_with_runtime run --detach --pull=never --name "$INSTANCE-$name" --replace --restart=unless-stopped \
+    --network "$INFERENCE_NETWORK" --network-alias "$name" \
     "${GPU_ARGS[@]}" --shm-size 2g \
     --env HF_HOME=/cache/huggingface --env HF_HUB_OFFLINE=1 --env TRANSFORMERS_OFFLINE=1 \
     --env QWEN3_TTS_SERVICE_HOST=0.0.0.0 --env QWEN3_TTS_SERVICE_PORT=8771 \
     --env QWEN3_TTS_MODEL=/models/qwen3-tts \
     --env "QWEN3_TTS_DTYPE=$(env_value QWEN3_TTS_DTYPE bfloat16)" \
-    --env "QWEN3_TTS_GPU_MEMORY_FRACTION=$(env_value QWEN3_TTS_GPU_MEMORY_FRACTION)" \
+    --env "QWEN3_TTS_GPU_MEMORY_FRACTION=$fraction" \
     --env "QWEN3_TTS_ATTENTION_IMPLEMENTATION=$(env_value QWEN3_TTS_ATTENTION_IMPLEMENTATION eager)" \
     --env "QWEN3_TTS_QUEUE_WAIT_SECONDS=$(env_value QWEN3_TTS_QUEUE_WAIT_SECONDS 30)" \
     --env "QWEN3_TTS_MAX_PENDING=$(env_value QWEN3_TTS_MAX_PENDING 64)" \
@@ -349,13 +369,15 @@ run_app() {
   fi
   if [[ $(env_value SAHAYA_JOIN_LLM_NETWORK false) == true ]]; then args+=(--network "$INSTANCE-llm"); fi
   if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true ]]; then
-    local model device
+    local model device devices
     model=$(resolve_path "$(env_value SAHAYA_ENHANCE_MODEL_DIR "$ROOT_DIR/.models/resemble-enhance/enhancer_stage2")")
     device=$(env_value PODMAN_ENHANCE_GPU_DEVICE)
     if [[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) == cpu ]]; then
       args+=(--env "OMP_NUM_THREADS=$(env_value OMP_NUM_THREADS "$(env_value SAHAYA_VOICE_CPU_THREADS 6)")")
     elif [[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) == cuda* ]]; then
-      args+=(--device "$device")
+      IFS=, read -ra devices <<<"$(env_value PODMAN_ENHANCE_GPU_DEVICES "$device")"
+      args+=(--env NVIDIA_VISIBLE_DEVICES=void)
+      for device in "${devices[@]}"; do args+=(--device "$device"); done
       if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then args+=(--group-add keep-groups); fi
     fi
     args+=(--volume "$model:/models/resemble-enhance:ro,z" --env RESEMBLE_ENHANCE_RUN_DIR=/models/resemble-enhance)
@@ -396,23 +418,33 @@ probe_selected_gpu() {
 }
 
 verify_selected_gpus() {
+  local index
   if needs_gemma; then
     probe_selected_gpu Gemma "$(env_value PODMAN_GEMMA_GPU_DEVICE)" "$(env_value GEMMA_GPU_DEVICE)" "$(env_value LLAMA_CPP_IMAGE)"
   fi
   if needs_ming && [[ $(env_value MING3_TTS_DEVICE cuda:0) != cpu ]]; then
-    probe_selected_gpu Ming "$(env_value PODMAN_MING_GPU_DEVICE)" "$(env_value MING3_GPU_DEVICE)" "$MING_IMAGE"
+    for ((index=1; index <= $(env_value SAHAYA_MING_COUNT 1); index++)); do
+      probe_selected_gpu "Ming $index" "$(voice_setting PODMAN_MING_GPU_DEVICES "$index" "$(env_value PODMAN_MING_GPU_DEVICE)")" \
+        "$(voice_setting MING3_GPU_DEVICES "$index" "$(env_value MING3_GPU_DEVICE)")" "$MING_IMAGE"
+    done
   fi
   if needs_qwen; then
-    probe_selected_gpu 'Qwen TTS' "$(env_value PODMAN_QWEN_GPU_DEVICE)" "$(env_value QWEN3_TTS_GPU_DEVICE)" "$QWEN_IMAGE"
+    for ((index=1; index <= $(env_value SAHAYA_QWEN_COUNT 1); index++)); do
+      probe_selected_gpu "Qwen TTS $index" "$(voice_setting PODMAN_QWEN_GPU_DEVICES "$index" "$(env_value PODMAN_QWEN_GPU_DEVICE)")" \
+        "$(voice_setting QWEN3_TTS_GPU_DEVICES "$index" "$(env_value QWEN3_TTS_GPU_DEVICE)")" "$QWEN_IMAGE"
+    done
   fi
   if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true && $(env_value RESEMBLE_ENHANCE_DEVICE cuda) == cuda* ]]; then
-    probe_selected_gpu 'Resemble Enhance' "$(env_value PODMAN_ENHANCE_GPU_DEVICE)" "$(env_value ENHANCE_GPU_DEVICE)" "$APP_IMAGE"
+    for ((index=1; index <= $(env_value SAHAYA_ENHANCE_COUNT 1); index++)); do
+      probe_selected_gpu "Resemble Enhance $index" "$(voice_setting PODMAN_ENHANCE_GPU_DEVICES "$index" "$(env_value PODMAN_ENHANCE_GPU_DEVICE)")" \
+        "$(voice_setting ENHANCE_GPU_DEVICES "$index" "$(env_value ENHANCE_GPU_DEVICE)")" "$APP_IMAGE"
+    done
   fi
 }
 
 start_stack() {
   require_podman
-  local scope=()
+  local index scope=()
   if [[ "$COMMAND" == models-start ]]; then scope+=(--models-only); fi
   "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR" ${scope[@]+"${scope[@]}"}
   load_podman_options
@@ -424,8 +456,16 @@ start_stack() {
   ensure_network "$INFERENCE_NETWORK" --internal
   if with_video; then ensure_network "$RENDER_NETWORK" --internal; fi
   if needs_gemma; then start_service llama-gemma run_gemma; fi
-  if needs_ming; then start_service ming3-tts run_ming; fi
-  if needs_qwen; then start_service qwen3-tts run_qwen; fi
+  if needs_ming; then
+    for ((index=1; index <= $(env_value SAHAYA_MING_COUNT 1); index++)); do
+      start_service "$(voice_suffix ming3-tts "$index")" run_ming "$index"
+    done
+  fi
+  if needs_qwen; then
+    for ((index=1; index <= $(env_value SAHAYA_QWEN_COUNT 1); index++)); do
+      start_service "$(voice_suffix qwen3-tts "$index")" run_qwen "$index"
+    done
+  fi
   if with_postgres; then start_service postgres run_postgres; fi
   if with_video; then start_service render run_render; fi
   if [[ "$COMMAND" == start ]]; then start_service app run_app; fi
@@ -438,17 +478,26 @@ stop_stack() {
   for name in "$INSTANCE"-{app,render,qwen3-tts,ming3-tts,llama-gemma,postgres}; do
     if podman container exists "$name" 2>/dev/null; then podman stop --ignore "$name" >/dev/null; fi
   done
+  local extra
+  extra=$(podman ps --all --format '{{.Names}}')
+  while IFS= read -r name; do
+    if [[ "$name" =~ ^${INSTANCE}-(ming3-tts|qwen3-tts)-[0-9]+$ ]]; then podman stop --ignore "$name" >/dev/null; fi
+  done <<<"$extra"
   printf 'Sahaya containers stopped. Persistent data was not deleted.\n'
 }
 
 restart_stack() {
   require_podman
-  local found=false name
+  local found=false name index
   local selected=()
   if with_postgres; then selected+=("$INSTANCE-postgres"); fi
   if needs_gemma; then selected+=("$INSTANCE-llama-gemma"); fi
-  if needs_ming; then selected+=("$INSTANCE-ming3-tts"); fi
-  if needs_qwen; then selected+=("$INSTANCE-qwen3-tts"); fi
+  if needs_ming; then
+    for ((index=1; index <= $(env_value SAHAYA_MING_COUNT 1); index++)); do selected+=("$INSTANCE-$(voice_suffix ming3-tts "$index")"); done
+  fi
+  if needs_qwen; then
+    for ((index=1; index <= $(env_value SAHAYA_QWEN_COUNT 1); index++)); do selected+=("$INSTANCE-$(voice_suffix qwen3-tts "$index")"); done
+  fi
   if with_video; then selected+=("$INSTANCE-render"); fi
   selected+=("$INSTANCE-app")
   for name in "${selected[@]}"; do
@@ -462,7 +511,7 @@ restart_stack() {
 
 status_stack() {
   require_podman
-  podman ps --all --filter "name=^${INSTANCE}-(app|render|qwen3-tts|ming3-tts|llama-gemma|postgres|llm-gateway|vllm-[0-9]+)$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+  podman ps --all --filter "name=^${INSTANCE}-(app|render|(qwen3-tts|ming3-tts)(-[0-9]+)?|llama-gemma|postgres|llm-gateway|vllm-[0-9]+)$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 }
 
 backup_data() {
@@ -490,7 +539,7 @@ backup_data() {
 case "$COMMAND" in
   preflight) exec "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR" ;;
   gpu-check) gpu_check ;;
-  build|models-build) build_images ;;
+  build|app-build|models-build) build_images ;;
   start|models-start) start_stack ;;
   stop) stop_stack ;;
   restart) restart_stack ;;

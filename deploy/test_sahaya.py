@@ -60,7 +60,7 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
         cards, stats, cdi = [], [], []
         for index, uuid in enumerate(parents):
             cards.append(f"GPU {index}: NVIDIA H200 (UUID: {uuid})")
-            total, free = (15360, 14904) if capability == "7.5" else (81920, 65536)
+            total, free = (15360, 14904) if capability == "7.5" else (81920, 79872)
             stats.append(f"{uuid}, {total}, {free}, {capability}")
             cdi.append(f"nvidia.com/gpu={index}" if aliases else f"nvidia.com/gpu={uuid}")
             if mig:
@@ -91,10 +91,10 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
 
     def test_malformed_configuration_reports_step_path_and_traceback(self):
         self.replicas.write_text('{"OPENAI_API_KEY":"private-fixture-key", "replicas":]}')
-        output = self.execute(action="install", succeeds=False)
+        output = self.execute(("n",), action="install", succeeds=False)
         self.assertIn("[FAILED] Step 2 of 6", output)
         self.assertIn("replicas.json at line 1, column", output)
-        self.assertEqual(output.count("Diagnostic log: "), 2)
+        self.assertIn("Configuration recovery declined", output)
         path, log = self.diagnostic_log(output)
         self.assertIn("Command: deploy/sahaya install", log)
         self.assertIn("Traceback (most recent call last)", log)
@@ -104,7 +104,7 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
         self.assertIn(str(path), retrieved)
         self.assertIn(log, retrieved)
         self.replicas.write_text("[]")
-        self.assertIn("JSON object with a replicas array", self.execute(action="install", succeeds=False))
+        self.assertIn("JSON object with a replicas array", self.execute(("n",), action="install", succeeds=False))
 
     def test_permission_failure_and_fallback_location(self):
         state = self.root / "state"
@@ -174,7 +174,7 @@ esac
         self.set_inventory()
         # GPUs and their children appear together. Reject an alias of an already
         # selected rank as well as its parent before choosing distinct MIG ranks.
-        prompts = ["l"] + [""] * 7 + ["2", "2", "1", "3", "5", "6"] + ["s", "s", "s", "", "Example.EDU", "y"]
+        prompts = ["all", "l", "1", "4", "2", "2", "1", "3", "5", "6", "s", "s", "s", "", "Example.EDU", "y"]
         output = self.execute(prompts, "--instance", "sahaya-stage", "--oci-runtime", "runc")
         self.assertIn("already assigned", output)
         self.assertIn("1g.18gb", output)
@@ -227,12 +227,12 @@ esac
         self.assertNotIn("installation declined", eof)
         fixture = self.root / "test-gemma.gguf"
         fixture.write_bytes(b"GGUF" + (3).to_bytes(4, "little") + (1).to_bytes(8, "little") + bytes(8))
-        choices = ("maybe", " Y ", "2", "2", str(fixture), "c", "g", "2", "YeS", "c",
+        choices = ("maybe", " Y ", "all", "2", "2", str(fixture), "c", "", "g", "", "2", "YeS", "c", "",
                    "Y", "", "", "example.edu", "YES")
         output = self.execute(choices)
         self.assertIn("Please enter yes or no", output)
         self.assertIn("Gemma with llama.cpp", output)
-        self.assertNotIn(device(101, "GPU"), output)
+        self.assertIn("Unallocated pool devices: " + device(100, "GPU"), output)
         self.assertTrue((self.root / ".models/tools/nft/usr/sbin/nft").is_file())
         site = self.read_settings()
         self.assertEqual(site["OPENAI_BASE_URL"], "http://llama-gemma:8080/v1")
@@ -250,7 +250,7 @@ esac
 
     def test_two_whole_gpu_config_shares_explicitly_and_uses_cpu_enhancer(self):
         self.set_inventory(mig=False, aliases=False)
-        args = ["l", "1", "1", "1", "", "", "0.6", "", "1", "g", "1", "g", "2", "c"]
+        args = ["all", "l", "1", "1", "1", "g", "", "1", "g", "", "2", "c", ""]
         output = self.execute(args + ["y", "4096", "", "example.edu", "y"])
         self.assertIn("Estimated peak Ming VRAM", output)
         self.assertIn("Estimated shared peak", output)
@@ -261,10 +261,10 @@ esac
 
     def test_t4_staging_uses_one_gpu_and_separate_loopback_ports(self):
         self.set_inventory(mig=False, capability="7.5")
-        answers = ["", "", "", "", "", "18001", "2", "s", "s", "s", "13001", "example.edu", "y"]
+        answers = ["all", "", "", "2", "s", "s", "s", "13001", "example.edu", "y"]
         self.execute(answers, "--instance", "sahaya-tyrone-stage", "--profile", "tyrone-t4")
         site = self.read_settings()
-        self.assertEqual(site["OPENAI_BASE_URL"], "http://sahaya-tyrone-stage-llm-gateway:18001/v1")
+        self.assertEqual(site["OPENAI_BASE_URL"], "http://sahaya-tyrone-stage-llm-gateway:18000/v1")
         self.assertEqual(site["OPENAI_MODELS"], cli.stack.STAGING_MODEL)
         self.assertEqual(site["SAHAYA_HTTP_PORT"], "13001")
         config = json.loads(self.replicas.read_text())
@@ -273,7 +273,7 @@ esac
 
     def test_sharing_over_budget_and_cancellation_leave_configuration_absent(self):
         self.set_inventory(mig=False)
-        args = ["l", "1", "1", "1", "", "", "0.8", "", "1", "g", "1", "s", "s"]
+        args = ["all", "l", "1", "1", "1", "g", "", "1", "s", "s"]
         output = self.execute(args + ["y", "8192", "", "example.edu"], succeeds=False)
         self.assertIn("exceeding", output)
         self.assertFalse(self.site.exists())
@@ -299,13 +299,147 @@ esac
     def test_busy_app_port_prompts_for_an_unused_port(self):
         self.set_inventory(mig=False, capability="7.5")
         self.fake("ss", "echo 'LISTEN 0 5 127.0.0.1:13000 0.0.0.0:*'\n")
-        answers = ["", "", "", "", "", "18000", "2", "s", "s", "s", "", "13009", "example.edu", "y"]
+        answers = ["all", "", "", "2", "s", "s", "s", "", "13009", "example.edu", "y"]
         output = self.execute(answers, "--profile", "tyrone-t4", "--instance", "fixture-stage")
         self.assertIn("Port already in use: 13000", output)
         self.assertEqual(self.read_settings()["SAHAYA_HTTP_PORT"], "13009")
 
+    def test_pool_and_multiple_instances_generate_consistent_settings(self):
+        self.set_inventory()
+        answers = ["2-3,5,6", "l", "2", "1", "4", "2", "3", "c", "2", "g", "2", "5", "6",
+                   "c", "2", "", "example.edu", "y"]
+        output = self.execute(answers, "--max-model-len", "auto")
+        self.assertIn("from the authorized resource pool", output)
+        config = json.loads(self.replicas.read_text())
+        self.assertEqual(set(config["gpu_pool"]), {device(n) for n in range(1, 5)})
+        self.assertEqual(config["voice_instances"], {
+            "ming": [None, None], "qwen": [device(3), device(4)], "enhance": [None, None],
+        })
+        self.assertEqual(config["max_context"], "auto")
+        site = self.read_settings()
+        self.assertEqual(site["SAHAYA_MING_ENDPOINTS"], "http://ming3-tts:8773,http://ming3-tts-2:8773")
+        self.assertEqual(site["SAHAYA_QWEN_ENDPOINTS"], "http://qwen3-tts:8771,http://qwen3-tts-2:8771")
+        self.assertEqual(site["VOICE_ENHANCEMENT_MAX_CONCURRENCY"], "2")
+        self.assertEqual(len(cli.services(site, config, "podman")), 9)
+
+    def test_legacy_fields_migrate_without_changing_explicit_vllm_settings(self):
+        self.set_inventory()
+        answers = ["all", "l", "1", "4", "2", "3", "5", "6", "s", "s", "s", "", "example.edu", "y"]
+        self.execute(answers)
+        config = json.loads(self.replicas.read_text())
+        config.pop("pipeline_parallel")
+        config.update(tensor_parallel=2, max_context=16384, max_concurrent=2)
+        config.pop("voice_instances")
+        config.pop("gpu_pool")
+        self.replicas.write_text(json.dumps(config))
+        before = self.snapshot()
+        self.execute()
+        self.assertEqual(self.snapshot()[self.site], before[self.site])
+        self.assertEqual(self.snapshot()[self.token], before[self.token])
+        self.assertEqual(json.loads(self.replicas.read_text()),
+                         {**config, "pipeline_parallel": 2})
+
+    def test_recovery_backs_up_invalid_config_and_keeps_site_credentials(self):
+        self.set_inventory(mig=False)
+        answers = ["1", "l", "", "1", "1", "s", "s", "s", "", "example.edu", "y"]
+        self.execute(answers)
+        credentials = self.read_settings()
+        invalid = b"broken\xff"
+        self.replicas.write_bytes(invalid)
+        before = self.snapshot()
+        self.assertIn("recovery declined", self.execute(["n"], succeeds=False))
+        self.assertEqual(before, self.snapshot())
+        self.assertIn("Preserving the previous model configuration", self.execute(["y", *answers]))
+        backups = list((self.root / ".models" / "config-backups").glob("replicas-*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), invalid)
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        self.assertEqual(self.snapshot()[self.token], before[self.token])
+        self.assertEqual(self.read_settings()["OPENMAIC_SESSION_SIGNING_SECRET"],
+                         credentials["OPENMAIC_SESSION_SIGNING_SECRET"])
+        self.assertIn("QWEN3_TTS_CLASSROOM_ENABLED=false", self.environment.read_text())
+        self.assertIn("VOICE_ENHANCEMENT_ENABLED=false", self.environment.read_text())
+
+    def test_saved_gpu_outside_current_inventory_triggers_recovery(self):
+        self.set_inventory(mig=False)
+        answers = ["all", "l", "", "1", "1", "s", "s", "s", "", "example.edu", "y"]
+        self.execute(answers)
+        config = json.loads(self.replicas.read_text())
+        config["replicas"][0]["devices"] = [device(999, "GPU")]
+        self.replicas.write_text(json.dumps(config))
+        before = self.snapshot()
+        self.assertIn("choose GPU allocations again", self.execute(["n"], succeeds=False))
+        self.assertEqual(before, self.snapshot())
+        self.execute(["y", *answers])
+        self.assertEqual(json.loads(self.replicas.read_text())["replicas"][0]["devices"], [device(100, "GPU")])
+        self.assertEqual(self.snapshot()[self.token], before[self.token])
+
+    def test_refreshes_stale_generated_environment_after_confirmation(self):
+        self.set_inventory(mig=False)
+        self.execute(["1", "l", "", "1", "1", "s", "s", "s", "", "example.edu", "y"])
+        original = self.environment.read_bytes()
+        with self.environment.open("a") as settings:
+            settings.write("STALE_SETTING=old\n")
+        stale = self.environment.read_bytes()
+        self.assertIn("refresh declined", self.execute(["n"], succeeds=False))
+        self.assertEqual(self.environment.read_bytes(), stale)
+        self.execute(["y"])
+        self.assertEqual(self.environment.read_bytes(), original)
+        backup, = (self.root / ".models/config-backups").glob("generated-*.env")
+        self.assertEqual(backup.read_bytes(), stale)
+
 
 class Validation(unittest.TestCase):
+    def test_compose_renders_isolated_workers_with_assigned_gpus(self):
+        if cli.installer.version("docker", "compose", "version", "--short") < (2, 24, 4):
+            self.skipTest("Docker Compose 2.24.4+ is required to render this fixture")
+        site = {
+            "SAHAYA_VOICE_MANAGED": "true", "SAHAYA_LOCAL_MING": "true", "SAHAYA_LOCAL_QWEN": "true",
+            "SAHAYA_MING_COUNT": "2", "SAHAYA_QWEN_COUNT": "2", "SAHAYA_ENHANCE_COUNT": "2",
+            "MING3_TTS_DEVICE": "cpu", "QWEN3_TTS_GPU_DEVICE": device(1),
+            "QWEN3_TTS_GPU_DEVICES": f"{device(1)},{device(2)}",
+            "SAHAYA_QWEN_MEMORY_FRACTIONS": "0.24,unset",
+            "SAHAYA_WITH_ENHANCEMENT": "true", "ENHANCE_GPU_DEVICES": f"{device(3)},{device(4)}",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("docker-compose.yml", "docker-compose.ming-cpu.yml", "docker-compose.enhance.yml"):
+                shutil.copy2(ROOT / name, root)
+            env_file = root / ".env"
+            env_file.write_text("")
+            with patch.object(cli, "ROOT", root), patch.object(cli, "ENV", env_file):
+                _, compose, _ = cli.commands(site, "docker")
+            result = subprocess.run([*compose, "config", "--format", "json"], cwd=root, check=True,
+                                    capture_output=True, text=True, env={**os.environ, "QWEN3_TTS_GPU_DEVICE": "all"})
+        effective = json.loads(result.stdout)["services"]
+        for index, name in enumerate(("qwen3-tts", "qwen3-tts-2"), 1):
+            assigned = effective[name]["deploy"]["resources"]["reservations"]["devices"]
+            self.assertEqual([entry["device_ids"] for entry in assigned], [[device(index)]])
+        self.assertNotIn("build", effective["qwen3-tts-2"])
+        self.assertEqual(effective["qwen3-tts-2"]["image"], "sahaya-qwen3-tts")
+        ming = effective["ming3-tts-2"]
+        self.assertFalse(ming["deploy"]["resources"]["reservations"].get("devices"))
+        self.assertTrue(next(mount for mount in ming["volumes"] if mount["target"] == "/app/data")["read_only"])
+        self.assertEqual(ming["environment"]["MING3_TTS_DEVICE"], "cpu")
+
+    def test_managed_app_reuses_an_image_only_when_its_build_settings_match(self):
+        site = {"SAHAYA_VOICE_MANAGED": "true", "SAHAYA_WITH_ENHANCEMENT": "true",
+                "NEXT_PUBLIC_ENABLE_VIDEO_EXPORT": "false"}
+        labels = {"org.sahaya.voice-instances": "1", "org.sahaya.enhancement": "true",
+                  "org.sahaya.video-export": "false"}
+        with patch.object(cli, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(labels))):
+            self.assertTrue(cli.app_image_current(site, "podman", "sahaya"))
+            self.assertFalse(cli.app_image_current({**site, "SAHAYA_WITH_ENHANCEMENT": "false"}, "podman", "sahaya"))
+
+    def test_stale_cleanup_only_removes_stopped_speech_containers_for_this_deployment(self):
+        existing = {"stage-qwen3-tts", "stage-qwen3-tts-2", "other-qwen3-tts-2", "stage-app"}
+        with patch.object(cli, "active_names", return_value=existing), patch.object(cli, "run") as run:
+            with self.assertRaisesRegex(cli.SetupError, "still running"):
+                cli.remove_stale_voice_containers("podman", "stage", {"stage-qwen3-tts"}, {"stage-qwen3-tts-2"})
+            run.assert_not_called()
+            cli.remove_stale_voice_containers("podman", "stage", {"stage-qwen3-tts"}, set())
+            run.assert_called_once_with("podman", "rm", "stage-qwen3-tts-2")
+
     def test_diagnostic_redaction_handles_headers_flags_and_signed_urls(self):
         sensitive = ("fixture-api", "fixture-cookie", "second-cookie", "flag-token",
                      "url-pass", "signing-value", "header-value")
@@ -444,7 +578,7 @@ class Validation(unittest.TestCase):
             "SAHAYA_LOCAL_QWEN": "false",
             "SAHAYA_WITH_VIDEO": "false",
         }
-        with patch.object(cli, "run") as run:
+        with patch.object(cli, "run") as run, patch.object(cli, "readiness", return_value={"Application": "Ready"}):
             cli.operate("verify", "podman", settings, {"managed_llm": False})
         command = run.call_args.args
         self.assertIn(settings["SAHAYA_LLM_VERIFY_URL"], command)

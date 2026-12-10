@@ -1,5 +1,6 @@
 import { getQwen3TtsPreviewServiceConfig } from '@/lib/voice-cloning/config';
 import { runWithQwen3TtsCapacity } from '@/lib/server/qwen3-tts-capacity';
+import { localTtsEndpoints, selectLocalTtsInstance } from '@/lib/voice-cloning/local-tts-instance';
 import { concatenatePcmWav } from '@/lib/voice-comparison/audio';
 import {
   TeachingVoiceError,
@@ -32,8 +33,9 @@ async function request(
   endpoint: string,
   init: RequestInit,
   operation: TeachingVoiceProviderOperation,
+  baseUrl: string,
 ): Promise<Response> {
-  const { baseUrl, timeoutMs } = getQwen3TtsPreviewServiceConfig();
+  const { timeoutMs } = getQwen3TtsPreviewServiceConfig();
   const execute = async () => {
     const controller = new AbortController();
     let timedOut = false;
@@ -100,7 +102,11 @@ async function request(
   return operation === 'provider_registration' ||
     operation === 'preview_generation' ||
     operation === 'synthesis'
-    ? runWithQwen3TtsCapacity(execute, init.signal ?? undefined)
+    ? runWithQwen3TtsCapacity(
+        execute,
+        init.signal ?? undefined,
+        process.env.SAHAYA_QWEN_ENDPOINTS ? baseUrl : undefined,
+      )
     : execute();
 }
 
@@ -147,8 +153,23 @@ export function splitQwenSynthesisTextPreservingText(
 }
 
 export class Qwen3TtsVoiceCloningProvider implements VoiceCloningProvider {
+  private readonly endpoints = localTtsEndpoints(
+    process.env.SAHAYA_QWEN_ENDPOINTS,
+    getQwen3TtsPreviewServiceConfig().baseUrl,
+  );
+  private instance?: Promise<string>;
+
+  private async request(
+    endpoint: string,
+    init: RequestInit,
+    operation: TeachingVoiceProviderOperation,
+  ) {
+    this.instance ??= selectLocalTtsInstance(this.endpoints);
+    return request(endpoint, init, operation, await this.instance);
+  }
+
   async healthCheck(): Promise<{ ok: boolean; provider: string; modelLoaded: boolean }> {
-    const response = await request('/health', {}, 'health_check');
+    const response = await this.request('/health', {}, 'health_check');
     const result = (await response.json()) as {
       ok?: unknown;
       provider?: unknown;
@@ -166,7 +187,7 @@ export class Qwen3TtsVoiceCloningProvider implements VoiceCloningProvider {
     referenceText: string;
     cloneMode: Qwen3TtsCloneMode;
   }): Promise<void> {
-    const response = await request(
+    const response = await this.request(
       '/profiles',
       {
         method: 'POST',
@@ -232,7 +253,7 @@ export class Qwen3TtsVoiceCloningProvider implements VoiceCloningProvider {
     const chunks = splitQwenSynthesisTextPreservingText(input.text);
     const parts: Uint8Array[] = [];
     for (const text of chunks) {
-      const response = await request(
+      const response = await this.request(
         '/synthesize',
         {
           method: 'POST',
@@ -272,10 +293,15 @@ export class Qwen3TtsVoiceCloningProvider implements VoiceCloningProvider {
   }
 
   async deleteProfile(input: { providerReferenceId: string }): Promise<void> {
-    await request(
-      `/profiles/${encodeURIComponent(input.providerReferenceId)}`,
-      { method: 'DELETE' },
-      'profile_deletion',
+    await Promise.all(
+      this.endpoints.map((baseUrl) =>
+        request(
+          `/profiles/${encodeURIComponent(input.providerReferenceId)}`,
+          { method: 'DELETE' },
+          'profile_deletion',
+          baseUrl,
+        ),
+      ),
     );
   }
 }

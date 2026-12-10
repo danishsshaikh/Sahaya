@@ -936,7 +936,11 @@ export async function generateVoiceComparisonPreview(input: {
   return runControlledVoicePreview({
     providerId: input.request.providerId,
     requestKey: `voice-preview:${input.ownerId}:${cacheKey}`,
-    concurrency: externalConfig?.maxConcurrency ?? 1,
+    concurrency:
+      externalConfig?.maxConcurrency ??
+      (input.request.providerId === 'qwen3-tts'
+        ? Math.max(1, Math.min(32, Number(process.env.SAHAYA_QWEN_COUNT) || 1))
+        : 1),
     task: async () => {
       const secondCached = input.request.bypassCache
         ? null

@@ -57,16 +57,24 @@ def snapshot_path(config):
 def validate(config):
     for key, minimum, maximum in [
         ("pipeline_parallel", 1, 64), ("tensor_parallel", 1, 64),
-        ("max_context", 1, 262144), ("max_concurrent", 1, 1024), ("gateway_port", 1024, 65535),
+        ("max_concurrent", 1, 1024), ("gateway_port", 1024, 65535),
     ]:
-        if type(config[key]) is not int or not minimum <= config[key] <= maximum:
+        if key == "max_concurrent" and key not in config:
+            continue
+        value = config.get(key, 1 if key == "tensor_parallel" else None)
+        if type(value) is not int or not minimum <= value <= maximum:
             raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
     staging = is_staging(config)
     if config.get("profile", "production") not in ("production", STAGING_PROFILE):
         raise ValueError("Unsupported serving profile")
-    tp = config["tensor_parallel"]
-    if staging and (config["image"] != STAGING_IMAGE or config["pipeline_parallel"] != 1 or tp != 1 or config["max_context"] > 8192):
-        raise ValueError("Tyrone staging uses the pinned CUDA 12.9 image, one GPU per replica and up to 8192 context tokens")
+    tp = config.get("tensor_parallel", 1)
+    context = config.get("max_context")
+    if "max_context" in config and context != "auto" and (
+        type(context) is not int or not (1 <= context <= (8192 if staging else 262144) or context == -1)
+    ):
+        raise ValueError('max_context must be a supported token count, "auto", or -1')
+    if staging and (config["image"] != STAGING_IMAGE or config["pipeline_parallel"] != 1 or tp != 1):
+        raise ValueError("Tyrone staging uses the pinned CUDA 12.9 image and one GPU per instance")
     # Attention head counts below apply to the pinned production checkpoint.
     if not staging and (24 % tp or (4 % tp and tp % 4)):
         raise ValueError("Tensor parallelism must partition 24 attention heads and 4 KV heads")
@@ -83,8 +91,8 @@ def validate(config):
         raise ValueError("Use the local image built by this stack or a digest-pinned vLLM image")
     replicas = config["replicas"]
     if not isinstance(replicas, list) or not 1 <= len(replicas) <= 32:
-        raise ValueError("Configure between 1 and 32 replicas")
-    expected = config["pipeline_parallel"] * config["tensor_parallel"]
+        raise ValueError("Configure between 1 and 32 LLM instances")
+    expected = config["pipeline_parallel"] * tp
     reserved = config.get("reserved_devices", [])
     if not isinstance(reserved, list) or any(not isinstance(d, str) or not UUID.fullmatch(d) for d in reserved):
         raise ValueError("reserved_devices must contain GPU/MIG UUIDs assigned to other services")
@@ -106,20 +114,20 @@ def validate(config):
     for index, replica in enumerate(replicas, 1):
         port, devices = replica["port"], replica["devices"]
         if type(port) is not int or not 1024 <= port <= 65535 or port in ports:
-            raise ValueError(f"Replica {index} requires a unique port between 1024 and 65535")
+            raise ValueError(f"LLM instance {index} requires a unique port between 1024 and 65535")
         ports.add(port)
         if not isinstance(devices, list) or len(devices) != expected:
-            raise ValueError(f"Replica {index} requires exactly {expected} explicitly allocated GPU UUIDs")
+            raise ValueError(f"LLM instance {index} requires exactly {expected} explicitly allocated GPU UUIDs")
         kinds = set()
         for device in devices:
             if not isinstance(device, str) or not UUID.fullmatch(device):
                 raise ValueError("Use GPU- or MIG- UUIDs from the approved CDI allocation, never indices or all")
             if device.lower() in seen:
-                raise ValueError(f"Overlapping device assignment on replica {index}: {device}")
+                raise ValueError(f"Overlapping device assignment on LLM instance {index}: {device}")
             seen.add(device.lower())
             kinds.add(device.split("-")[0])
         if len(kinds) > 1:
-            raise ValueError("Mixing whole GPUs and MIG slices in one replica is unsupported")
+            raise ValueError("Mixing whole GPUs and MIG slices in one LLM instance is unsupported")
     return replicas
 
 
@@ -163,14 +171,15 @@ def replica_args(config, replica):
         f"/weights/{snapshot_path(config)}", "--served-model-name", model_name(config),
         "--host", "0.0.0.0", "--port", str(replica["port"]),
         "--pipeline-parallel-size", str(config["pipeline_parallel"]),
-        "--tensor-parallel-size", str(config["tensor_parallel"]),
         "--distributed-executor-backend", "mp", "--model-impl", "vllm", "--disable-custom-all-reduce",
         "--cpu-offload-gb", "0",
-        "--max-model-len", str(config["max_context"]),
-        "--max-num-seqs", str(config["max_concurrent"]),
         "--gpu-memory-utilization", str(config["gpu_memory_utilization"]),
         "--enable-auto-tool-choice",
     ]
+    for key, option in (("tensor_parallel", "--tensor-parallel-size"), ("max_context", "--max-model-len"),
+                        ("max_concurrent", "--max-num-seqs")):
+        if key in config:
+            args.extend((option, str(config[key])))
     if is_staging(config):
         return args + ["--dtype", "float16", "--attention-backend", "TRITON_ATTN",
                        "--enforce-eager", "--tool-call-parser", "hermes"]
@@ -181,7 +190,7 @@ def replica_args(config, replica):
 # Reports intentionally contain fixed messages and structured runtime facts.
 # Startup logs can include site paths or request data and stay local.
 REMEDIES = {
-    "vram": "Check free MiB on each allocated slice. Adjust context or concurrency only after measuring model startup.",
+    "vram": 'Check free memory on each selected device. If the model context does not fit, add resources or explicitly select vLLM --max-model-len auto or a supported token count.',
     "visibility": "Compare allocated UUIDs with nvidia-ctk cdi list and CUDA visibility. Check OCI access, CDI spec and MIG layout.",
     "nccl": "Check the loaded NCCL library, CUDA driver and distinct MIG ranks. Run the probe with the same runtime and devices.",
     "driver": "Check NVIDIA driver and CUDA userspace compatibility, including CUDA driver API 13+ for multi-rank MIG.",
@@ -251,7 +260,7 @@ def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
                 "--entrypoint", "python3", image,
                 "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={ranks}",
                 "/gpu-probe.py", ",".join(replica["devices"]), f"/weights/{snapshot_path(config)}",
-                str(config["pipeline_parallel"]), str(config["max_context"]),
+                str(config["pipeline_parallel"]), str(config.get("max_context", "model")),
                 str(config["gpu_memory_utilization"]), config.get("profile", "production"), timeout=150, capture_output=True,
             )
             probe_report(result.stdout)
@@ -264,7 +273,7 @@ def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
             category = "timeout" if isinstance(error, subprocess.TimeoutExpired) else classify_failure(
                 stdout + (error.stderr or "")
             )
-            raise ValueError(f"Replica {index} GPU preflight failed [{category}]. {REMEDIES[category]}") from None
+            raise ValueError(f"LLM instance {index} GPU preflight failed [{category}]. {REMEDIES[category]}") from None
         finally:
             subprocess.run([*engine, "rm", "-f", probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -284,8 +293,9 @@ def print_status(run, ids, instance="sahaya"):
         report = {"container": name, "status": status}
         if type(state.get("ExitCode")) is int:
             report["exit_code"] = state["ExitCode"]
-        if name != gateway and (status != "running" or state.get("OOMKilled")):
-            result = run("logs", "--tail", "80", identifier, capture_output=True, timeout=10)
+        if name != gateway and (status != "running" or state.get("OOMKilled")
+                                or (state.get("Health") or {}).get("Status") != "healthy"):
+            result = run("logs", "--tail", "80", identifier, capture_output=True, timeout=10, private_output=True)
             code = "vram" if state.get("OOMKilled") else classify_failure(result.stdout + result.stderr)
             report.update(failure=code, action=REMEDIES[code])
         print(json.dumps(report))
@@ -324,6 +334,8 @@ def main():
         launch = diagnostics.run if diagnostics else subprocess.run
         if diagnostics:
             kwargs.setdefault("stdin", subprocess.DEVNULL)
+        else:
+            kwargs.pop("private_output", None)
         return launch([*engine, *command], check=True, text=True, **kwargs)
 
     def names(label, all_containers=True):
@@ -427,8 +439,12 @@ def main():
                     raise ValueError(f"Network {name} has the wrong isolation setting")
         try:
             for index, replica in enumerate(replicas, 1):
+                health = ("python3 -c \"import urllib.request; "
+                          f"urllib.request.urlopen('http://127.0.0.1:{replica['port']}/health', timeout=3)\"")
                 run("run", "-d", "--pull=never", "--restart=unless-stopped",
                     "--name", f"{namespace}-vllm-{index}", "--label", replica_label,
+                    "--health-cmd", health,
+                    "--health-interval", "10s", "--health-timeout", "5s", "--health-start-period", "360s",
                     "--network", backend_network, "--shm-size=4g", *replica["gpu_args"], *weights,
                     "--volume", f"{namespace}-vllm-cache-{index}:/root/.cache/vllm",
                     "-e", "VLLM_CACHE_ROOT=/root/.cache/vllm",

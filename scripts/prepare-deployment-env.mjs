@@ -34,6 +34,25 @@ try {
   );
   const profileValues = parseEnv(profile);
   const siteValues = parseEnv(site);
+  if (siteValues.SAHAYA_VOICE_MANAGED === 'true') {
+    if (siteValues.SAHAYA_LOCAL_MING === 'false' && !siteValues.MING3_TTS_BASE_URL) {
+      profileValues.MING3_TTS_PREVIEW_ENABLED = 'false';
+    }
+    if (siteValues.SAHAYA_LOCAL_QWEN === 'false' && !siteValues.QWEN3_TTS_BASE_URL) {
+      profileValues.QWEN3_TTS_CLASSROOM_ENABLED = 'false';
+      profileValues.QWEN3_TTS_PREVIEW_ENABLED = 'false';
+    }
+    if (siteValues.SAHAYA_WITH_ENHANCEMENT === 'false') {
+      for (const key of Object.keys(profileValues).filter((name) =>
+        name.startsWith('VOICE_ENHANCEMENT_'),
+      )) {
+        profileValues[key] = 'false';
+      }
+    }
+    if (siteValues.SAHAYA_WITH_VIDEO === 'false' && !siteValues.RENDER_SERVICE_URL) {
+      profileValues.NEXT_PUBLIC_ENABLE_VIDEO_EXPORT = 'false';
+    }
+  }
   if (Object.values(siteValues).some((value) => /[\r\n]/.test(value))) {
     throw new Error('Use single-line assignments in the site environment.');
   }

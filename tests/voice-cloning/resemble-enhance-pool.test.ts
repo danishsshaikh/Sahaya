@@ -54,6 +54,24 @@ afterEach(() => {
 });
 
 describe('Resemble Enhance worker pool', () => {
+  it('starts the configured workers on distinct CUDA devices', async () => {
+    const pending = deferred<VoiceEnhancementResult>();
+    const factory = vi.fn((_device: string) => ({
+      enhance: () => pending.promise,
+      close: vi.fn(),
+    }));
+    const pool = new ResembleEnhancePool(
+      config({ maxConcurrency: 2, devices: ['cuda:0', 'cuda:1'] }),
+      factory,
+    );
+    const first = pool.enhance({ audio: new Uint8Array([1]), format: 'wav' });
+    const second = pool.enhance({ audio: new Uint8Array([2]), format: 'wav' });
+    expect(factory.mock.calls).toEqual([['cuda:0'], ['cuda:1']]);
+    pending.resolve(result(7));
+    await Promise.all([first, second]);
+    pool.close();
+  });
+
   it('coalesces duplicate audio while enhancement is in flight', async () => {
     const pending = deferred<VoiceEnhancementResult>();
     const worker: VoiceEnhancementWorker = {

@@ -158,6 +158,26 @@ SAHAYA_RESUME_RUNNING=true SAHAYA_TEST_GPU_OUTPUT='GPU 0: fixture (UUID: GPU-123
 grep -Fq -- '--network none --device nvidia.com/gpu=0 --env NVIDIA_VISIBLE_DEVICES=void' "$SAHAYA_TEST_TRACE"
 grep -Fq -- '--name sahaya-llama-gemma' "$SAHAYA_TEST_TRACE"
 ! grep -Fq -- 'do-not-log-this' "$SAHAYA_TEST_TRACE"
+
+cat "$TEST_DIR/full.env" >"$TEST_DIR/multi.env"
+cat >>"$TEST_DIR/multi.env" <<'EOF'
+SAHAYA_VOICE_MANAGED=true
+MING3_TTS_DEVICE=cpu
+SAHAYA_MING_COUNT=2
+SAHAYA_QWEN_COUNT=2
+PODMAN_QWEN_GPU_DEVICES=nvidia.com/gpu=2,nvidia.com/gpu=0
+SAHAYA_QWEN_MEMORY_FRACTIONS=0.24,unset
+EOF
+: >"$SAHAYA_TEST_TRACE"
+launcher tts multi start >/dev/null
+grep -Eq -- '--name sahaya-ming3-tts-2 .*--network-alias ming3-tts-2 .*--env MING3_TTS_EMBEDDING_ROOT=/tmp/ming-embeddings .*:/app/data:ro,z' "$SAHAYA_TEST_TRACE"
+grep -Eq -- '--name sahaya-qwen3-tts .*--device nvidia.com/gpu=2 .*--env QWEN3_TTS_GPU_MEMORY_FRACTION=0.24' "$SAHAYA_TEST_TRACE"
+grep -Eq -- '--name sahaya-qwen3-tts-2 .*--device nvidia.com/gpu=0 .*--env QWEN3_TTS_GPU_MEMORY_FRACTION= ' "$SAHAYA_TEST_TRACE"
+SAHAYA_TEST_RUNNING_NAMES=$'sahaya-ming3-tts-2\nsahaya-qwen3-tts-2\nother-qwen3-tts-2' launcher tts multi stop >/dev/null
+grep -Fxq 'stop --ignore sahaya-ming3-tts-2' "$SAHAYA_TEST_TRACE"
+grep -Fxq 'stop --ignore sahaya-qwen3-tts-2' "$SAHAYA_TEST_TRACE"
+! grep -Fq 'stop --ignore other-qwen3-tts-2' "$SAHAYA_TEST_TRACE"
+
 : >"$SAHAYA_TEST_TRACE"
 launcher basic basic start >/dev/null
 touch "$TEST_DIR/data/app/existing-classroom"

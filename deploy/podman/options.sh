@@ -107,6 +107,13 @@ container_endpoint_defaults() {
   local binding
   for binding in MING3_TTS_BASE_URL=http://ming3-tts:8773 \
     QWEN3_TTS_BASE_URL=http://qwen3-tts:8771 RENDER_SERVICE_URL=http://render-service:9000; do
+    if [[ $(env_value SAHAYA_VOICE_MANAGED false) == true ]]; then
+      case "${binding%%=*}" in
+        MING3_TTS_BASE_URL) [[ $(env_value SAHAYA_LOCAL_MING false) == true ]] || continue ;;
+        QWEN3_TTS_BASE_URL) [[ $(env_value SAHAYA_LOCAL_QWEN false) == true ]] || continue ;;
+        RENDER_SERVICE_URL) [[ $(env_value SAHAYA_WITH_VIDEO true) == true ]] || continue ;;
+      esac
+    fi
     if [[ -z $(env_value "${binding%%=*}") ]]; then
       printf '%s\n' "$binding"
     fi

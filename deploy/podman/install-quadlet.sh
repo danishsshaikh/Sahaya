@@ -30,6 +30,12 @@ resolve_path() {
 
 source "$ROOT_DIR/deploy/podman/options.sh"
 ENV_FILE=$(cd "$(dirname "$ENV_FILE")" && pwd)/$(basename "$ENV_FILE")
+for service in MING QWEN ENHANCE; do
+  if [[ $(env_value "SAHAYA_${service}_COUNT" 1) -gt 1 ]]; then
+    printf '%s\n' 'This Quadlet template supports one instance per speech service. Use deploy/sahaya start for this configuration.' >&2
+    exit 1
+  fi
+done
 
 DATA_DIR=$(resolve_path "${DATA_DIR:-$(env_value SAHAYA_DATA_DIR "${XDG_DATA_HOME:-$HOME/.local/share}/sahaya")}")
 MODE=${MODE:-$(env_value SAHAYA_MODE basic)}

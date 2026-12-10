@@ -15,14 +15,13 @@ interface QwenCapacityState {
 const MAX_PENDING_QWEN_TASKS = 64;
 
 const capacityGlobal = globalThis as typeof globalThis & {
-  __openmaicQwen3TtsCapacity?: QwenCapacityState;
+  __openmaicQwen3TtsCapacity?: Map<string, QwenCapacityState>;
 };
-const state =
-  capacityGlobal.__openmaicQwen3TtsCapacity ??
-  (capacityGlobal.__openmaicQwen3TtsCapacity = {
-    running: false,
-    pending: [],
-  });
+const states = (capacityGlobal.__openmaicQwen3TtsCapacity ??= new Map());
+function stateFor(instance = ''): QwenCapacityState {
+  if (!states.has(instance)) states.set(instance, { running: false, pending: [] });
+  return states.get(instance)!;
+}
 
 function abortError(): Error {
   if (typeof DOMException !== 'undefined') return new DOMException('Aborted', 'AbortError');
@@ -31,7 +30,7 @@ function abortError(): Error {
   return error;
 }
 
-function dispatchNext(): void {
+function dispatchNext(state: QwenCapacityState): void {
   while (state.pending.length > 0) {
     const next = state.pending.shift()!;
     if (next.onAbort) next.signal?.removeEventListener('abort', next.onAbort);
@@ -46,7 +45,7 @@ function dispatchNext(): void {
   state.running = false;
 }
 
-async function acquire(signal?: AbortSignal): Promise<void> {
+async function acquire(state: QwenCapacityState, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) throw abortError();
   if (!state.running && state.pending.length === 0) {
     state.running = true;
@@ -74,7 +73,7 @@ async function acquire(signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * The one in-process admission gate for every Qwen3-TTS model operation.
+ * The in-process admission gate for each Qwen3-TTS worker.
  *
  * Classroom narration, single-action retries, comparison/course previews, and
  * Teaching Voice previews all use the same provider adapter and therefore the
@@ -85,23 +84,29 @@ async function acquire(signal?: AbortSignal): Promise<void> {
 export async function runWithQwen3TtsCapacity<T>(
   task: () => Promise<T>,
   signal?: AbortSignal,
+  instance?: string,
 ): Promise<T> {
-  await acquire(signal);
+  const state = stateFor(instance);
+  await acquire(state, signal);
   try {
     return await task();
   } finally {
-    dispatchNext();
+    dispatchNext(state);
   }
 }
 
 export function qwen3TtsCapacitySnapshotForTests(): { running: boolean; pending: number } {
+  const state = stateFor();
   return { running: state.running, pending: state.pending.length };
 }
 
 export function clearQwen3TtsCapacityForTests(): void {
-  for (const pending of state.pending.splice(0)) {
-    if (pending.onAbort) pending.signal?.removeEventListener('abort', pending.onAbort);
-    pending.reject(new Error('Qwen3-TTS capacity queue cleared for tests.'));
+  for (const state of states.values()) {
+    for (const pending of state.pending.splice(0)) {
+      if (pending.onAbort) pending.signal?.removeEventListener('abort', pending.onAbort);
+      pending.reject(new Error('Qwen3-TTS capacity queue cleared for tests.'));
+    }
+    state.running = false;
   }
-  state.running = false;
+  states.clear();
 }
