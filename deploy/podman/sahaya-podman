@@ -151,6 +151,7 @@ build_images() {
   [[ -f "$ENV_FILE" ]] || { printf 'Missing %s\n' "$ENV_FILE" >&2; exit 1; }
   load_podman_options
   if [[ "$COMMAND" == build ]]; then
+    printf 'Build stage: Sahaya application\n'
     public_build_args
     if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true ]]; then
       BUILD_ARGS+=(--target runner-enhance --build-arg APP_BASE_IMAGE=node:22.22.3-bookworm-slim)
@@ -159,6 +160,7 @@ build_images() {
   fi
 
   if needs_ming; then
+    printf 'Build stage: Ming voice service\n'
     local source base
     source=$(resolve_path "$(env_value MING3_TTS_SOURCE_DIR "$ROOT_DIR/.models/sources/ming3-tts")")
     base=$(env_value TTS_CUDA_BASE_IMAGE docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:77f17f843507062875ce8be2a6f76aa6aa3df7f9ef1e31d9d7432f4b0f563dee)
@@ -169,6 +171,7 @@ build_images() {
   fi
 
   if needs_qwen; then
+    printf 'Build stage: Qwen voice service\n'
     local source base
     source=$(resolve_path "$(env_value QWEN3_TTS_SOURCE_DIR "$ROOT_DIR/.models/sources/qwen3-tts")")
     base=$(env_value TTS_CUDA_BASE_IMAGE docker.io/pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime@sha256:77f17f843507062875ce8be2a6f76aa6aa3df7f9ef1e31d9d7432f4b0f563dee)
@@ -179,9 +182,11 @@ build_images() {
   fi
 
   if with_video; then
+    printf 'Build stage: MP4 renderer\n'
     podman_with_runtime build --tag "$RENDER_IMAGE" --file "$ROOT_DIR/render-service/Dockerfile" "$ROOT_DIR/render-service"
   fi
   if needs_gemma; then
+    printf 'Build stage: Gemma inference runtime\n'
     podman pull "$(env_value LLAMA_CPP_IMAGE ghcr.io/ggml-org/llama.cpp:server-cuda)"
   fi
   if with_postgres; then podman pull docker.io/library/postgres:16; fi

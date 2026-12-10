@@ -36,7 +36,7 @@ def run(*command, check=True, **options):
     return subprocess.run(command, cwd=ROOT, check=check, text=True, **options)
 
 
-def logged(label, *command, env=None, secrets=()):
+def logged(label, *command, env=None, secrets=(), model_progress=False):
     directory = ROOT / ".models/logs"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     sensitive = re.compile(r"token|secret|authorization|password|api[_-]?key", re.IGNORECASE)
@@ -50,6 +50,7 @@ def logged(label, *command, env=None, secrets=()):
         with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace") as process:
             def record():
+                last_progress = 0.0
                 for line in process.stdout:
                     for value in hidden:
                         line = line.replace(value, "[redacted]")
@@ -57,8 +58,14 @@ def logged(label, *command, env=None, secrets=()):
                                   "[redacted]", line)
                     log.write(line)
                     log.flush()
-                    if VERBOSE or line.startswith(("Downloading ", "Reused ")):
+                    transfer = re.search(r"\b\d+(?:\.\d+)?[KMGT]?B/\d+(?:\.\d+)?[KMGT]?B\b", line)
+                    if VERBOSE or line.startswith("Build stage: ") or (
+                        model_progress and line.startswith(("Downloading ", "Reused ", "Verified "))
+                    ):
                         print(line.rstrip(), flush=True)
+                    elif model_progress and transfer and time.monotonic() - last_progress >= 10:
+                        print(f"  Model transfer: {transfer[0]}", flush=True)
+                        last_progress = time.monotonic()
 
             reader = threading.Thread(target=record, daemon=True)
             reader.start()

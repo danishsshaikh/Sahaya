@@ -705,7 +705,8 @@ def download(site, config):
     installer.check_utilities("git")
     python = installer.hf_python()
     installer.logged("Preparing selected models", python, ROOT / "deploy/assets.py", *pending,
-                     env={**os.environ, "SAHAYA_REUSE_CACHE": site.get("SAHAYA_REUSE_CACHE", "")})
+                     env={**os.environ, "SAHAYA_REUSE_CACHE": site.get("SAHAYA_REUSE_CACHE", "")},
+                     model_progress=True)
 
 
 def commands(site, engine):

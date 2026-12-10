@@ -214,6 +214,7 @@ def fetch_checkpoint(model, token):
     scratch = model.marker.with_suffix(".tmp")
     scratch.write_text(json.dumps(verified_files))
     scratch.replace(model.marker)
+    print(f"Verified {len(verified_files)} files for {model.repo}.", flush=True)
 
 
 def fetch_source(model):
