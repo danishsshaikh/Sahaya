@@ -339,6 +339,7 @@ esac
 
 [[ $(env_value SAHAYA_LOCAL_MING true) == true ]] || needs_ming=false
 [[ $(env_value SAHAYA_LOCAL_QWEN true) == true ]] || needs_qwen=false
+if [[ $(env_value SAHAYA_LOCAL_GEMMA false) == true ]]; then needs_gemma=true; fi
 needs_enhance_gpu=$needs_enhance
 needs_ming_gpu=$needs_ming
 [[ $(env_value MING3_TTS_DEVICE cuda:0) != cpu ]] || needs_ming_gpu=false
@@ -361,11 +362,11 @@ fi
 if [[ "$needs_gemma" == true ]]; then
   gemma_dir=$(resolve_path "$(env_value GEMMA_MODEL_DIR "$ROOT_DIR/.models/gemma")")
   gemma_file=$(env_value GEMMA_GGUF_FILE gemma.gguf)
-  require_dir 'Gemma model' "$gemma_dir"
-  if [[ ! -r "$gemma_dir/$gemma_file" ]]; then
-    fail "Gemma GGUF is missing or unreadable: $gemma_dir/$gemma_file"
+  gemma_path=$(env_value GEMMA_GGUF_PATH "$gemma_dir/$gemma_file")
+  if [[ ! -f "$gemma_path" || ! -r "$gemma_path" ]]; then
+    fail "Gemma GGUF is missing or unreadable. Run deploy/sahaya download or select an existing checkpoint."
   else
-    ok "Gemma GGUF is readable: $gemma_dir/$gemma_file"
+    ok "Gemma checkpoint is readable."
   fi
 fi
 

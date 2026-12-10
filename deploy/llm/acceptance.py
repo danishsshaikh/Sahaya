@@ -2,11 +2,13 @@
 """Low-volume Chat Completions checks against an authorized staging gateway."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -24,6 +26,42 @@ class RejectRedirects(HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+@contextmanager
+def container_request(container, engine, base_url, token, path, payload):
+    # Only the synthetic diagnostic request is transferred. The credential
+    # travels over stdin and never appears in the child process arguments.
+    node = """
+    const { readFileSync } = require('node:fs');
+    const { Readable } = require('node:stream');
+    const { pipeline } = require('node:stream/promises');
+    const { url, token, payload } = JSON.parse(readFileSync(0, 'utf8'));
+    fetch(url, {
+      redirect: 'manual', signal: AbortSignal.timeout(120000),
+      method: payload === null ? 'GET' : 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: payload === null ? undefined : JSON.stringify(payload),
+    }).then(async response => {
+      process.stdout.write(response.status + '\\n');
+      if (response.ok && response.body) await pipeline(Readable.fromWeb(response.body), process.stdout);
+    }).catch(() => { process.exitCode = 1; });
+    """
+    url = base_url.rstrip("/") + path
+    with subprocess.Popen([engine, "exec", "-i", container, "node", "-e", node],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            process.stdin.write(json.dumps({"url": url, "token": token, "payload": payload}).encode())
+            process.stdin.close()
+            status = process.stdout.readline().strip()
+            if not status.isdigit():
+                raise CheckFailure("The application could not reach its private model endpoint.")
+            if status != b"200":
+                raise HTTPError(url, int(status), "Inference HTTP error", {}, None)
+            yield process.stdout
+        finally:
+            if process.poll() is None:
+                process.terminate()
 
 
 def gateway_request(opener, base_url, token, path, payload=None):
@@ -54,6 +92,8 @@ def run_checks(args):
     opener = build_opener(RejectRedirects())
 
     def request(path, payload=None):
+        if args.container:
+            return container_request(args.container, args.engine, args.base_url, token, path, payload)
         return gateway_request(opener, args.base_url, token, path, payload)
 
     def payload(text, **extra):
@@ -140,6 +180,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--token-file", type=Path)
+    parser.add_argument("--container")
+    parser.add_argument("--engine", choices=("podman", "docker"), default="podman")
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--concurrency", type=int, choices=range(1, 9), default=2)
     args = parser.parse_args()

@@ -6,12 +6,17 @@ from fnmatch import fnmatch
 from getpass import getpass
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import sys
 
 from installer import ROOT, SetupError, run
 from llm import stack
+
+GEMMA_MODEL = "gemma-4-12b-it"
+GEMMA_FILE = "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf"
+GEMMA_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda-b13119@sha256:69767ed034dd325226b3981e1ee5a4a54b74cc7de838b1142afc72eda444c061"
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,8 @@ class Model:
 
 
 MODELS = {
+    "gemma": Model("unsloth/gemma-4-12B-it-qat-GGUF", "980b060c40a8539ac159e0501a3e0f66a6365af3",
+                   "gemma", (GEMMA_FILE,), pattern=GEMMA_FILE),
     "llm": Model(stack.MODEL, stack.REVISION, "hf", ("config.json", "model.safetensors.index.json")),
     "llm-tyrone": Model(stack.STAGING_MODEL, stack.STAGING_REVISION, "hf",
                         ("config.json", "model.safetensors.index.json")),
@@ -57,6 +64,7 @@ MODELS = {
 
 def selected(site, config):
     return [name for name, enabled in (
+        ("gemma", config.get("llm_backend") == "gemma" and site.get("GEMMA_DOWNLOAD") == "true"),
         ("llm-tyrone" if stack.is_staging(config) else "llm", config.get("managed_llm", True)),
         ("ming", site.get("SAHAYA_LOCAL_MING", "true") == "true"),
         ("qwen", site.get("SAHAYA_LOCAL_QWEN", "true") == "true"),
@@ -77,19 +85,62 @@ def source_ready(model):
     return status.returncode == 0 and not status.stdout
 
 
-def verified(model):
+def verify_manifest(model, cache=None):
+    marker = model.marker if cache is None else cache / model.marker.name
+    snapshot = model.snapshot if cache is None else cache / model.snapshot.relative_to(ROOT / ".models")
     try:
-        entries = json.loads(model.marker.read_text())
+        entries = json.loads(marker.read_text())
         if not set(model.required) <= entries.keys():
-            return False
+            return None
         for name, fingerprint in entries.items():
-            file = model.snapshot / name
+            relative = PurePosixPath(name)
+            if relative.is_absolute() or ".." in relative.parts or not name:
+                return None
+            file = snapshot / name
             stats = file.stat()
-            if [stats.st_size, stats.st_mtime_ns] != fingerprint:
-                return False
-        return True
+            if not file.is_file() or [stats.st_size, stats.st_mtime_ns] != fingerprint:
+                return None
+        return entries
     except (OSError, ValueError, TypeError, AttributeError):
-        return False
+        return None
+
+
+def verified(model):
+    return verify_manifest(model) is not None
+
+
+def reuse(model, cache):
+    if cache is None:
+        return
+    entries = verify_manifest(model, cache)
+    source = cache / model.snapshot.relative_to(ROOT / ".models")
+    if entries and not verified(model):
+        for name in entries:
+            destination = model.snapshot / name
+            if destination.exists() or destination.is_symlink():
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link((source / name).resolve(strict=True), destination)
+            except OSError:
+                # An inaccessible or cross-filesystem cache is not modified.
+                break
+        else:
+            if all([(model.snapshot / name).stat().st_size,
+                     (model.snapshot / name).stat().st_mtime_ns] == value
+                   for name, value in entries.items()):
+                model.marker.write_text(json.dumps(entries))
+                print(f"Reused verified files for {model.repo}.", flush=True)
+    if model.source:
+        git_source = cache / "sources" / model.target
+        destination = ROOT / ".models/sources" / model.target
+        if not destination.exists() and (git_source / ".git").is_dir():
+            exists = run("git", "-C", git_source, "cat-file", "-e", model.source[1] + "^{commit}",
+                         check=False, capture_output=True)
+            if not exists.returncode:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                run("git", "clone", "--local", git_source, destination)
+                print(f"Reused the local source repository for {model.target}.", flush=True)
 
 
 def pending(site, config):
@@ -151,8 +202,9 @@ def fetch_checkpoint(model, token):
                        allow_patterns=list(missing), max_workers=4)
         options["cache_dir" if model.target == "hf" else "local_dir"] = model.location
         plan = snapshot_download(**options, dry_run=True)
-        check_disk(model.location, sum(file.file_size for file in plan if file.will_download))
-        print(f"Provisioning {len(missing)} missing files for {model.repo}.", flush=True)
+        size = sum(file.file_size for file in plan if file.will_download)
+        check_disk(model.location, size)
+        print(f"Downloading {len(missing)} files for {model.repo} ({size / 2**30:.2f} GiB planned).", flush=True)
         snapshot_download(**options)
         for name, metadata in missing.items():
             fingerprint = checkpoint_fingerprint(model.snapshot / name, metadata)
@@ -196,9 +248,11 @@ def provision(names):
     from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RevisionNotFoundError
     import httpx
     token = None
+    cache = os.environ.get("SAHAYA_REUSE_CACHE")
     for name in names:
         model = MODELS[name]
         try:
+            reuse(model, Path(cache) if cache else None)
             try:
                 fetch_checkpoint(model, token)
             except HfHubHTTPError as error:

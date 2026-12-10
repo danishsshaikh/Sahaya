@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 if sys.version_info < (3, 10):
@@ -42,19 +43,28 @@ def run(*command, check=True, **options):
     return subprocess.run(command, cwd=ROOT, check=check, text=True, **options)
 
 
-def device_list():
+def device_list(verbose=False):
     try:
         devices = inventory.discover()
     except ValueError as error:
         print(error)
         return {}
-    print("Host-visible devices. Select only devices allocated by your administrator or scheduler.")
-    print("Container access is checked separately before GPU startup.")
+    print("\nAvailable GPU devices")
+    print("Select only devices assigned to you. Container access is checked at startup.")
+    if devices and not verbose:
+        print(f'{"No.":>4}  {"Device":28} {"Total":>10} {"Free":>10}  Access')
     for index, device in enumerate(devices.values(), 1):
         memory = f"{device.free}/{device.total} MiB free/total" if device.free is not None else "VRAM unknown"
         names = ", ".join(device.aliases) or "no matching CDI name"
         parent = f" parent={device.parent}" if device.parent else ""
-        print(f"  {index:2}. {device.description} {device.uuid}{parent} {names}, {memory}, {device.access}")
+        if verbose:
+            print(f"  {index:2}. {device.description} {device.uuid}{parent} {names}, {memory}, {device.access}")
+        else:
+            description = f"GPU slice {device.description}" if device.parent else device.description
+            total = f"{device.total / 1024:.1f} GiB" if device.total is not None else "unknown"
+            free = f"{device.free / 1024:.1f} GiB" if device.free is not None else "unknown"
+            access = "not selectable" if not device.aliases or device.access == "denied by NVML" else "unverified"
+            print(f"{index:4}  {description:28} {total:>10} {free:>10}  {access}")
     return devices
 
 
@@ -116,9 +126,63 @@ def active_names(engine, include_stopped=False):
 
 def owns_name(name, instance):
     return re.fullmatch(
-        rf"{instance}-(?:app|render|qwen3-tts|ming3-tts|llama-gemma|postgres|llm-gateway|vllm-[0-9]+|(?:openmaic|render-service|ming3-tts|qwen3-tts)-[0-9]+)",
+        rf"{instance}-(?:app|render|qwen3-tts|ming3-tts|llama-gemma|postgres|llm-gateway|vllm-[0-9]+|(?:openmaic|render-service|ming3-tts|qwen3-tts|llama-gemma)-[0-9]+)",
         name,
     )
+
+
+def gemma_path(path):
+    if not path.is_absolute() or re.search(r"[\r\n\t#:,'\"$]", str(path)):
+        raise SetupError("Use an absolute GGUF path without quotes, colons, commas or shell syntax.")
+    try:
+        with path.open("rb") as model:
+            header = model.read(24)
+        if (not path.is_file() or len(header) != 24 or header[:4] != b"GGUF"
+                or int.from_bytes(header[4:8], "little") not in (2, 3)
+                or not int.from_bytes(header[8:16], "little")):
+            raise ValueError()
+    except (OSError, ValueError):
+        raise SetupError("The selected file is not a readable Gemma-compatible GGUF checkpoint.") from None
+    return path.resolve()
+
+
+def select_gemma(previous):
+    roots = (ROOT / ".models/gemma", Path.home() / "models",
+             Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "hub")
+    candidates = sorted({path.resolve() for root in roots if root.is_dir()
+                         for pattern in ("*gemma*/*.gguf", "*gemma*/snapshots/*/*.gguf", "gemma*.gguf")
+                         for path in root.glob(pattern) if path.is_file()})
+    if previous:
+        candidates = [Path(previous)] + [path for path in candidates if str(path) != previous]
+    print("Gemma checkpoint")
+    for index, path in enumerate(candidates, 1):
+        print(f"  {index}. Reuse {path.name}")
+    while True:
+        choice = input("Choose a listed file, enter its absolute path, or type download: ").strip()
+        if choice.casefold() == "download":
+            return assets.MODELS["gemma"].location / assets.GEMMA_FILE, True
+        if choice.isdecimal() and 1 <= int(choice) <= len(candidates):
+            return gemma_path(candidates[int(choice) - 1]), False
+        if choice.startswith(("/", "~/")):
+            return gemma_path(Path(choice).expanduser()), False
+        print("Enter a listed number, an absolute path, or download.")
+
+
+def model_cache(site, config, edits):
+    if site.get("SAHAYA_REUSE_CACHE"):
+        return
+    enabled = [assets.MODELS[name] for name in assets.selected({**site, **edits}, config)]
+    roots = sorted({path.resolve() for parent in {Path.home(), ROOT.parent}
+                    for path in parent.glob("*/.models") if path.is_dir() and path.resolve() != ROOT / ".models"})
+    caches = [(sum(assets.verify_manifest(model, path) is not None for model in enabled), path) for path in roots]
+    caches = sorted(((count, path) for count, path in caches if count), reverse=True)
+    if caches:
+        print("\nReusable verified model caches")
+        for index, (count, path) in enumerate(caches, 1):
+            print(f"  {index}. {path.parent.name} ({count} selected models)")
+        selection = number("Reuse cache number (0 to skip)", 1, 0, len(caches))
+        if selection:
+            edits["SAHAYA_REUSE_CACHE"] = str(caches[selection - 1][1])
 
 
 def configure_allocations(config, site, devices, instance, engine):
@@ -128,24 +192,53 @@ def configure_allocations(config, site, devices, instance, engine):
     staging = stack.is_staging(config)
     capability_floor = 7.5 if staging else 9
     label = "Tyrone FP16" if staging else "production FP8"
-    remote = input(f"LLM: [l]ocal {label} or [r]emote OpenAI-compatible endpoint? "
-                   + ("[r]: " if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" else "[l]: ")).strip().lower()
-    remote = remote or ("r" if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" else "l")
-    if remote not in ("l", "r"):
-        raise SetupError("Select l or r for the LLM.")
+    selectable = [item for item in devices.values() if item.aliases and item.access != "denied by NVML"]
+    production_available = any(not item.capability or float(item.capability) >= capability_floor for item in selectable)
+    gemma_available = any((not item.capability or float(item.capability) >= 7.5)
+                          and (item.total is None or item.total >= 8000) for item in selectable)
+    default = {"gemma": "g", "external": "r"}.get(config.get("llm_backend"), "l")
+    if site and site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" and config.get("llm_backend") != "gemma":
+        default = "r"
+    if default == "l" and not production_available:
+        default = "g" if gemma_available else "r"
+    print("\nChoose your AI model")
+    print(f"  1. {label} Qwen with vLLM" + ("" if production_available else " (compatible assigned GPU required)"))
+    print("  2. Lightweight Gemma with llama.cpp" + ("" if gemma_available else " (Turing or newer GPU with at least 8 GiB required)"))
+    print("  3. Connect to an existing AI server")
+    choice = input(f"Choose 1, 2 or 3 [{dict(l=1, g=2, r=3)[default]}]: ").strip().lower()
+    remote = {"1": "l", "2": "g", "3": "r"}.get(choice, choice or default)
+    if remote not in ("l", "g", "r"):
+        raise SetupError("Select model option 1, 2 or 3.")
     llm_devices = set()
+    edits.update(SAHAYA_LOCAL_GEMMA="false", PODMAN_GEMMA_GPU_DEVICE="", GEMMA_GPU_DEVICE="")
     if remote == "r":
-        url = endpoint("Trusted OpenAI-compatible endpoint ending in /v1", site.get("OPENAI_BASE_URL", "") if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" else "")
-        model = input("Served model ID" + (f" [{site['OPENAI_MODELS']}]" if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" else "") + ": ").strip()
-        model = model or (site.get("OPENAI_MODELS", "") if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" else "")
+        existing_external = site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" and site.get("SAHAYA_LOCAL_GEMMA") != "true"
+        url = endpoint("Trusted OpenAI-compatible endpoint ending in /v1", site.get("OPENAI_BASE_URL", "") if existing_external else "")
+        model = input("Served model ID" + (f" [{site['OPENAI_MODELS']}]" if existing_external else "") + ": ").strip()
+        model = model or (site.get("OPENAI_MODELS", "") if existing_external else "")
         if not url.endswith("/v1") or not re.fullmatch(r"[A-Za-z0-9_.:/-]+", model):
             raise SetupError("Provide a /v1 endpoint and its exact served model ID.")
         edits.update(SAHAYA_JOIN_LLM_NETWORK="false", OPENAI_BASE_URL=url, OPENAI_MODELS=model,
                      DEFAULT_MODEL=f"openai:{model}")
+    elif remote == "g":
+        if not gemma_available:
+            raise SetupError("Gemma needs an assigned CDI GPU with at least 8 GiB and compute capability 7.5 or newer.")
+        device = choose_device(devices, "Gemma", site.get("GEMMA_GPU_DEVICE"), assigned, True, capability_floor=7.5)
+        if device.total is not None and device.total < 8000:
+            raise SetupError("Select a Gemma device with at least 8 GiB.")
+        path, download = select_gemma(site.get("GEMMA_GGUF_PATH"))
+        assigned[device.uuid] = device
+        llm_devices.add(device.uuid)
+        config.update(gemma_device=device.uuid, gemma_memory_mib=8192)
+        edits.update(SAHAYA_JOIN_LLM_NETWORK="false", SAHAYA_LOCAL_GEMMA="true",
+                     GEMMA_GGUF_PATH=str(path), GEMMA_DOWNLOAD=str(download).lower(),
+                     GEMMA_GPU_DEVICE=device.uuid, PODMAN_GEMMA_GPU_DEVICE=device.aliases[0], GEMMA_SERVED_MODEL=assets.GEMMA_MODEL,
+                     GEMMA_CONTEXT_SIZE="16384", LLAMA_CPP_IMAGE=assets.GEMMA_IMAGE,
+                     OPENAI_BASE_URL="http://llama-gemma:8080/v1", OPENAI_MODELS=assets.GEMMA_MODEL,
+                     DEFAULT_MODEL=f"openai:{assets.GEMMA_MODEL}")
     else:
-        if not any(item.aliases and item.access != "denied by NVML" and
-                   (not item.capability or float(item.capability) >= capability_floor) for item in devices.values()):
-            raise SetupError(f"No selectable GPU was found for {label}. Check CDI and GPU permissions or use a remote endpoint.")
+        if not production_available:
+            raise SetupError(f"No selectable GPU was found for {label}. Choose a compatible model or check CDI access.")
         count = number("LLM replicas", len(old_replicas), 1, 32)
         pp = 1 if staging else number("Pipeline parallel size", config["pipeline_parallel"], 1, 64)
         tp = 1 if staging else number("Tensor parallel size", config["tensor_parallel"], 1, 64)
@@ -175,6 +268,10 @@ def configure_allocations(config, site, devices, instance, engine):
         edits.update(SAHAYA_JOIN_LLM_NETWORK="true", OPENAI_BASE_URL=f"http://{instance}-llm-gateway:{port}/v1",
                      OPENAI_MODELS=stack.model_name(config), DEFAULT_MODEL=f"openai:{stack.model_name(config)}")
     config["managed_llm"] = remote == "l"
+    config["llm_backend"] = {"l": "vllm", "g": "gemma", "r": "external"}[remote]
+    if remote != "g":
+        config.pop("gemma_device", None)
+        config.pop("gemma_memory_mib", None)
     services, estimates = {}, {}
     for index, (role, podman, docker) in enumerate(TTS_DEVICES):
         local = ("SAHAYA_LOCAL_MING", "SAHAYA_LOCAL_QWEN", "SAHAYA_WITH_ENHANCEMENT")[index]
@@ -204,7 +301,7 @@ def configure_allocations(config, site, devices, instance, engine):
             continue
         device = choose_device(devices, role, site.get(docker), assigned)
         if index < 2 and device.capability and float(device.capability) < 8:
-            if index != 1 or float(device.capability) < 7.5 or instance == "sahaya":
+            if index != 1 or float(device.capability) < 7.5 or (instance == "sahaya" and remote != "g"):
                 raise SetupError(f"{role}'s local BF16 runtime requires Ampere-class or newer. Choose CPU where offered or a remote endpoint.")
             if site.get("QWEN3_TTS_DTYPE") != "float16" and not confirm("Use explicit FP16 for Qwen TTS in this isolated Turing deployment?"):
                 raise SetupError("Qwen TTS FP16 staging declined.")
@@ -215,14 +312,18 @@ def configure_allocations(config, site, devices, instance, engine):
     sharing = {uuid for uuid in services.values() if uuid in llm_devices or list(services.values()).count(uuid) > 1}
     for uuid in sorted(sharing):
         roles = [role for role, device in services.items() if device == uuid]
-        if not confirm(f"Share {uuid} between " + ", ".join((["vLLM"] if uuid in llm_devices else []) + roles) + "?"):
+        llm_role = "Gemma" if remote == "g" else "vLLM"
+        if not confirm(f"Share the selected GPU between " + ", ".join(([llm_role] if uuid in llm_devices else []) + roles) + "?"):
             raise SetupError("Sharing declined. Rerun setup and choose separate devices, a CPU worker, or remote endpoints.")
         item = assigned[uuid]
         if item.total is None or item.free is None:
             raise SetupError("Sharing requires visible total and free VRAM for this exact device.")
         for role in roles:
-            estimates[role] = number(f"Estimated peak {role} VRAM (MiB)", config.get("service_memory_mib", {}).get(role, 0),
+            suggested = 5200 if remote == "g" and role == "Qwen TTS" else 0
+            estimates[role] = number(f"Estimated peak {role} VRAM (MiB)", config.get("service_memory_mib", {}).get(role, suggested),
                                      1, item.total)
+            if role == "Qwen TTS":
+                edits["QWEN3_TTS_GPU_MEMORY_FRACTION"] = f"{estimates[role] / item.total:.4f}"
     config.update(reserved_devices=list(dict.fromkeys(services.values())), shared_devices=sorted(sharing),
                   service_memory_mib=estimates, cdi_devices={uuid: item.aliases[0] for uuid, item in assigned.items()})
     edits.update(SAHAYA_LLM_MODE="gateway", SAHAYA_INSTANCE=instance,
@@ -234,20 +335,33 @@ def configure_allocations(config, site, devices, instance, engine):
     ports = [edits["SAHAYA_HTTP_PORT"]]
     if remote == "l":
         ports.append(config["gateway_port"])
-    installer.check_host_ports(ports)
-    print(f"Deployment {instance} ({engine})")
-    if remote == "l":
-        for index, replica in enumerate(config["replicas"], 1):
-            print(f"  LLM replica {index}: {', '.join(replica['devices'])}")
-    else:
-        print("  LLM: independent OpenAI-compatible endpoint")
+    while conflicts := installer.busy_ports(ports):
+        print("Port already in use: " + ", ".join(conflicts))
+        if remote == "l" and str(config["gateway_port"]) in conflicts:
+            new_port = number("Choose another model gateway port", config["gateway_port"] + 1, 1024, 65535)
+            if new_port in {replica["port"] for replica in config["replicas"]}:
+                print("That port is reserved for a model replica.")
+                continue
+            config["gateway_port"] = new_port
+            edits["OPENAI_BASE_URL"] = f"http://{instance}-llm-gateway:{new_port}/v1"
+        else:
+            edits["SAHAYA_HTTP_PORT"] = str(number("Choose another application port", int(edits["SAHAYA_HTTP_PORT"]) + 1, 1024, 65535))
+        ports = [edits["SAHAYA_HTTP_PORT"]] + ([config["gateway_port"]] if remote == "l" else [])
+        if len(set(map(str, ports))) < len(ports):
+            raise SetupError("Choose different application and gateway ports.")
+    print("\nInstallation summary")
+    print(f"  AI model: {dict(l='Qwen with vLLM', g='Gemma with llama.cpp', r='Existing AI server')[remote]}")
+    print(f"  Container engine: {engine}")
+    print(f"  Application port: {edits['SAHAYA_HTTP_PORT']}")
+    print("  Storage: persistent")
+    print(f"  Video export: {'enabled' if edits['SAHAYA_WITH_VIDEO'] == 'true' else 'disabled'}")
     for index, (role, _, _) in enumerate(TTS_DEVICES):
         value = services.get(role)
         if not value:
             value = ("remote" if edits.get(("MING3_TTS_BASE_URL", "QWEN3_TTS_BASE_URL", "")[index])
                      else "CPU" if (index == 0 and edits.get("MING3_TTS_DEVICE") == "cpu") or
                      (index == 2 and edits.get("RESEMBLE_ENHANCE_DEVICE") == "cpu") else "skipped")
-        print(f"  {role}: {value}")
+        print(f"  {role}: {'GPU' if value in services.values() else value}")
     print("GPU capacity estimates do not guarantee model or concurrent workload fit.")
     return edits
 
@@ -307,6 +421,7 @@ def validate_setup(config, site, devices, token, check_budget=True):
     if site.get("SAHAYA_LLM_MODE") != "gateway" or not model or site.get("DEFAULT_MODEL") != f"openai:{model}":
         raise SetupError("The gateway model configuration is invalid.")
     local = config.get("managed_llm", True)
+    gemma = config.get("llm_backend") == "gemma"
     instance = site.get("SAHAYA_INSTANCE", "sahaya")
     if local:
         stack.validate(config)
@@ -314,7 +429,17 @@ def validate_setup(config, site, devices, token, check_budget=True):
             raise SetupError("The gateway credentials differ. Run setup --rotate-credentials.")
         if model != stack.model_name(config) or site.get("OPENAI_BASE_URL") != f"http://{instance}-llm-gateway:{config['gateway_port']}/v1":
             raise SetupError("The app endpoint does not match the configured local production gateway.")
-    llm = {uuid for replica in config["replicas"] for uuid in replica["devices"]} if local else set()
+    if gemma:
+        if (token != site.get("OPENAI_API_KEY") or not stack.TOKEN.fullmatch(token or "")
+                or model != assets.GEMMA_MODEL or site.get("OPENAI_BASE_URL") != "http://llama-gemma:8080/v1"
+                or site.get("SAHAYA_LOCAL_GEMMA") != "true"
+                or config["gemma_device"] != site.get("GEMMA_GPU_DEVICE")
+                or site.get("LLAMA_CPP_IMAGE") != assets.GEMMA_IMAGE):
+            raise SetupError("The local Gemma configuration is inconsistent. Run setup --reconfigure.")
+        if site.get("GEMMA_DOWNLOAD") != "true":
+            gemma_path(Path(site["GEMMA_GGUF_PATH"]))
+    llm = ({uuid for replica in config["replicas"] for uuid in replica["devices"]} if local
+           else {config["gemma_device"]} if gemma else set())
     budgets = {}
     allocated = set()
     for role, podman, docker in TTS_DEVICES:
@@ -332,6 +457,8 @@ def validate_setup(config, site, devices, token, check_budget=True):
     combined = llm | allocated
     aliases = {site[docker]: site[podman] for _, podman, docker in TTS_DEVICES if site.get(docker)}
     aliases.update(config.get("cdi_devices", {}))
+    if gemma:
+        aliases[config["gemma_device"]] = site["PODMAN_GEMMA_GPU_DEVICE"]
     inventory.validate_allocations(devices, combined, aliases)
     if local and check_budget:
         for index, replica in enumerate(config["replicas"], 1):
@@ -346,13 +473,13 @@ def validate_setup(config, site, devices, token, check_budget=True):
                     raise SetupError("The planned GPU budget is below a first-pass checkpoint estimate. Add capacity or use an independent endpoint; precision and offload stay fixed.")
     for uuid in sorted(combined):
         item = devices[uuid.lower()]
-        minimum = 7.5 if stack.is_staging(config) else 9
+        minimum = 7.5 if gemma or stack.is_staging(config) else 9
         if uuid in llm and item.capability and float(item.capability) < minimum:
             raise SetupError(f"The selected local serving profile requires CUDA compute capability {minimum}.")
-        if uuid in llm and check_budget and item.total is not None and item.free is not None:
-            required = math.ceil(item.total * config["gpu_memory_utilization"])
+        if uuid in llm and check_budget and item.free is not None and (gemma or item.total is not None):
+            required = config["gemma_memory_mib"] if gemma else math.ceil(item.total * config["gpu_memory_utilization"])
             if item.free < required:
-                raise SetupError(f"{uuid} has {item.free} MiB free. The configured vLLM budget requires {required} MiB.")
+                raise SetupError(f"The selected AI GPU has {item.free} MiB free and needs an estimated {required} MiB. Free your own allocation or select a different device.")
         workers = budgets.get(uuid, [])
         if len(workers) + (uuid in llm) > 1:
             if uuid not in config.get("shared_devices", []) or any(not isinstance(cost, int) or cost <= 0 for _, cost in workers):
@@ -361,10 +488,10 @@ def validate_setup(config, site, devices, token, check_budget=True):
                 raise SetupError("No memory telemetry is available for the shared GPU.")
             estimate = sum(cost for _, cost in workers)
             if uuid in llm:
-                estimate += math.ceil(item.total * config["gpu_memory_utilization"])
+                estimate += config["gemma_memory_mib"] if gemma else math.ceil(item.total * config["gpu_memory_utilization"])
             if estimate > item.total or (check_budget and estimate > item.free):
                 raise SetupError(f"Estimated shared demand on {uuid} is {estimate} MiB, exceeding {item.free if check_budget else item.total} MiB. Use separate resources or revise allocations.")
-            print(f"{uuid}: estimated shared peak {estimate} MiB. Confirm actual peak usage under concurrent load.")
+            print(f"Estimated shared peak: {estimate} MiB. Confirm actual peak under concurrent load.")
 
 
 def publish_config(directory, outputs):
@@ -397,7 +524,7 @@ def publish_config(directory, outputs):
         raise
 
 
-def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=None):
+def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=None, verbose=False):
     os.umask(0o077)
     installer.check_utilities("git", "curl", "bash", "grep", "sed", "awk", "tar")
     installer.host_resources()
@@ -407,10 +534,10 @@ def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=N
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SetupError("Setup is already running in this checkout.") from None
-        setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile)
+        setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile, verbose)
 
 
-def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile):
+def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile, verbose=False):
     site_text = read_config_file(SITE)
     env_text = read_config_file(ENV)
     replica_text = read_config_file(REPLICAS)
@@ -434,7 +561,8 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     if engine == "docker" and (runtime or keep_groups):
         raise SetupError("Custom Podman runtime/group options require --engine podman.")
     engine_runtime = installer.check_engine(engine, runtime)
-    installer.prepare_container_network(engine)
+    runtime = runtime or engine_runtime
+    installer.prepare_container_network(engine, runtime)
     if keep_groups and engine_runtime != "crun":
         raise SetupError("Supplementary groups require crun. Select a compatible runtime or ask the administrator for direct device access.")
     config = json.loads(replica_text if replica_text is not None else (stack.ROOT / "replicas.example.json").read_text())
@@ -460,24 +588,32 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     if previous_engine and previous_engine != engine and (configure or rotate):
         names |= active_names(previous_engine)
     running = any(owns_name(name, instance) for name in names)
-    if site_text is None and any(owns_name(name, instance) for name in active_names(engine, include_stopped=True)):
-        raise SetupError("This deployment name is already in use. Choose a unique --instance in this checkout.")
+    if site_text is None:
+        occupied = active_names(engine, include_stopped=True)
+        proposed = f"sahaya-{re.sub(r'[^a-z0-9-]', '-', ROOT.name.lower())[:24].strip('-') or 'app'}"
+        while any(owns_name(name, instance) for name in occupied):
+            instance = input(f"Deployment name is already in use. Choose another [{proposed}]: ").strip() or proposed
+            if not INSTANCE_NAME.fullmatch(instance):
+                raise SetupError("Use a lowercase deployment name with letters, numbers and hyphens.")
+        running = False
     if running and (configure or rotate):
         raise SetupError("This deployment has running services. Stop them before setup changes configuration.")
-    devices = device_list()
+    devices = device_list(verbose) if configure or verbose else (inventory.discover() if
+              (config.get("managed_llm", True) or config.get("gemma_device") or config.get("reserved_devices")) else {})
     edits = {}
     if configure:
         edits = configure_allocations(config, site, devices, instance, engine)
+        model_cache(site, config, edits)
         edits["OPENMAIC_ALLOWED_EMAIL_DOMAIN"] = email_domain(site.get("OPENMAIC_ALLOWED_EMAIL_DOMAIN", ""))
         edits["SAHAYA_DEPLOY_ENGINE"] = engine
         if runtime:
             edits["SAHAYA_PODMAN_RUNTIME"] = runtime
         if keep_groups:
             edits["PODMAN_KEEP_GROUPS"] = "true"
-    local = config.get("managed_llm", True)
+    local = config.get("managed_llm", True) or config.get("llm_backend") == "gemma"
     token = token_text.strip() if token_text is not None else site.get("OPENAI_API_KEY")
     if local:
-        if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false":
+        if site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" and site.get("SAHAYA_LOCAL_GEMMA") != "true":
             token = None
         if rotate or not token:
             token = secrets.token_hex(32)
@@ -488,7 +624,8 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
             if "OPENAI_API_KEY" not in site:
                 edits["OPENAI_API_KEY"] = token
     elif rotate or (configure and (
-        site.get("SAHAYA_JOIN_LLM_NETWORK") != "false" or edits["OPENAI_BASE_URL"] != site.get("OPENAI_BASE_URL")
+        site.get("SAHAYA_JOIN_LLM_NETWORK") != "false" or site.get("SAHAYA_LOCAL_GEMMA") == "true"
+        or edits["OPENAI_BASE_URL"] != site.get("OPENAI_BASE_URL")
     )):
         api_key = getpass("OpenAI-compatible endpoint bearer token: ").strip()
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", api_key):
@@ -538,7 +675,8 @@ def download(site, config):
         return
     installer.check_utilities("git")
     python = installer.hf_python()
-    run(python, ROOT / "deploy/assets.py", *pending)
+    installer.logged("Preparing selected models", python, ROOT / "deploy/assets.py", *pending,
+                     env={**os.environ, "SAHAYA_REUSE_CACHE": site.get("SAHAYA_REUSE_CACHE", "")})
 
 
 def commands(site, engine):
@@ -568,6 +706,8 @@ def commands(site, engine):
         for key, profile in (("SAHAYA_LOCAL_MING", "gpu-ming"), ("SAHAYA_LOCAL_QWEN", "gpu-qwen"), ("SAHAYA_WITH_VIDEO", "video-export")):
             if site.get(key, "true") == "true":
                 app += ["--profile", profile]
+        if site.get("SAHAYA_LOCAL_GEMMA") == "true":
+            app += ["--profile", "gpu-gemma"]
     return instance, app, llm
 
 
@@ -579,6 +719,8 @@ def images_ready(site, config, engine, instance, app):
                 images.append(f"localhost/{instance}-{name}:local")
     else:
         images = run(*app, "config", "--images", capture_output=True).stdout.split()
+    if config.get("llm_backend") == "gemma" and site["LLAMA_CPP_IMAGE"] not in images:
+        images.append(site["LLAMA_CPP_IMAGE"])
     if config.get("managed_llm", True):
         images.extend([config["image"], stack.HAPROXY])
     return bool(images) and all(
@@ -587,28 +729,99 @@ def images_ready(site, config, engine, instance, app):
     )
 
 
+def services(site, config, engine):
+    instance = site.get("SAHAYA_INSTANCE", "sahaya")
+    model = "llm-gateway" if config.get("managed_llm", True) else (
+        "llama-gemma" if config.get("llm_backend") == "gemma" else None)
+    suffixes = {
+        "AI model": model,
+        "Ming": "ming3-tts" if site.get("SAHAYA_LOCAL_MING", "true") == "true" else None,
+        "Qwen TTS": "qwen3-tts" if site.get("SAHAYA_LOCAL_QWEN", "true") == "true" else None,
+        "Video renderer": ("render" if engine == "podman" else "render-service") if site.get("SAHAYA_WITH_VIDEO") == "true" else None,
+        "Application": "app" if engine == "podman" else "openmaic",
+    }
+    return {role: f"{instance}-{suffix}" + ("-1" if engine == "docker" and suffix != "llm-gateway" else "")
+            for role, suffix in suffixes.items() if suffix}
+
+
+def readiness(site, config, engine, wait=False):
+    selected = services(site, config, engine)
+    deadline = time.monotonic() + 600
+    previous = {}
+    while True:
+        states = {}
+        for role, name in selected.items():
+            state = installer.output(engine, "inspect", "--format", "{{json .State}}", name)
+            info = json.loads(state) if state else {}
+            status = info.get("Status")
+            health = (info.get("Health") or {}).get("Status")
+            if status == "running":
+                if engine == "podman" and health != "healthy" and (
+                    role != "AI model" or config.get("llm_backend") == "gemma"
+                ):
+                    if run(engine, "healthcheck", "run", name, check=False, capture_output=True).returncode == 0:
+                        health = "healthy"
+                if not health and role == "AI model" and config.get("managed_llm", True):
+                    health = "healthy" if installer.output("curl", "-fsS", "--max-time", "3",
+                        f"http://127.0.0.1:{config['gateway_port']}/health") else "starting"
+                states[role] = {"healthy": "Ready", "unhealthy": "Unhealthy"}.get(health, "Starting")
+            else:
+                states[role] = "Stopped" if status in {"exited", "stopped", "created"} else (
+                    "Starting" if status == "restarting" else "Unavailable")
+        if states != previous:
+            for role, state in states.items():
+                if state != previous.get(role):
+                    print(f"  {role:17} {state}", flush=True)
+            previous = states
+        if not wait or all(state == "Ready" for state in states.values()):
+            return
+        if time.monotonic() >= deadline:
+            raise SetupError("Some services did not become ready. Run deploy/sahaya status --verbose and see the installation log.")
+        time.sleep(5)
+
+
 def operate(action, engine, site, config):
     instance, app, llm = commands(site, engine)
     local_llm = config.get("managed_llm", True)
+    secrets_to_hide = [value for name, value in site.items() if re.search(r"KEY|SECRET|TOKEN|PASSWORD", name)]
     if action == "build":
         if local_llm:
-            run(*llm, "build")
-        run(*app, "build")
+            installer.logged("Preparing the model gateway images", *llm, "build", secrets=secrets_to_hide)
+        installer.logged("Building application and service images", *app, "build", secrets=secrets_to_hide)
+        if engine == "docker" and config.get("llm_backend") == "gemma":
+            installer.logged("Preparing the Gemma runtime", *app, "pull", "llama-gemma")
     elif action == "start":
         names = active_names(engine)
-        app_names = {f"{instance}-app", f"{instance}-openmaic-1"}
-        if names & app_names:
+        service_names = set(services(site, config, engine).values())
+        if service_names <= names:
             print("Sahaya is already running. Use status or verify.")
             return 0
-        devices = inventory.discover() if (local_llm or config.get("reserved_devices")) else {}
+        devices = inventory.discover() if (local_llm or config.get("gemma_device") or config.get("reserved_devices")) else {}
         expected = {f"{instance}-llm-gateway", *(f"{instance}-vllm-{index}" for index in range(1, len(config["replicas"]) + 1))}
-        validate_setup(config, site, devices, site.get("OPENAI_API_KEY"), check_budget=not expected <= names)
+        active_gpu = names & {f"{instance}-llama-gemma", f"{instance}-qwen3-tts", f"{instance}-ming3-tts"}
+        validate_setup(config, site, devices, site.get("OPENAI_API_KEY"), check_budget=not (expected <= names or active_gpu))
+        if config.get("llm_backend") == "gemma":
+            gemma_path(Path(site["GEMMA_GGUF_PATH"]))
+        if not {f"{instance}-app", f"{instance}-openmaic-1"} & names:
+            installer.check_host_ports([site.get("SAHAYA_HTTP_PORT", "3000")])
         if local_llm and not expected <= names:
             if expected & names:
                 raise SetupError("The gateway is partly running. Stop this deployment before restarting it.")
-            run(*llm, "start", "--replace-stopped")
-        run(*app, *(("start",) if engine == "podman" else ("up", "--wait", "--no-build")))
-    elif action in ("status", "stop"):
+            installer.logged("Starting the model gateway", *llm, "start", "--replace-stopped", secrets=secrets_to_hide)
+        installer.logged("Starting the selected services", *app, *(("start",) if engine == "podman" else (
+            "up", "--wait", "--wait-timeout", "600", "--no-build")),
+            env={**os.environ, "SAHAYA_RESUME_RUNNING": "true"}, secrets=secrets_to_hide)
+        readiness(site, config, engine, wait=True)
+    elif action == "status":
+        print("Sahaya deployment status")
+        readiness(site, config, engine)
+        if config.get("llm_backend") == "external" or (not local_llm and config.get("llm_backend") != "gemma"):
+            print("  AI model          External (use verify to test)")
+        if site.get("SAHAYA_WITH_ENHANCEMENT") == "true":
+            print("  Voice enhancement Use verify to check")
+        if not installer.VERBOSE:
+            return 0
+    if action in ("status", "stop"):
         app_action = "ps" if engine == "docker" and action == "status" else action
         first = run(*app, app_action, check=False)
         second = run(*llm, action, check=False) if local_llm else None
@@ -621,12 +834,17 @@ def operate(action, engine, site, config):
             run(*curl, f"http://127.0.0.1:{config['gateway_port']}/health")
             acceptance += ["--base-url", f"http://127.0.0.1:{config['gateway_port']}/v1", "--token-file", TOKEN,
                            "--model", stack.model_name(config)]
+        elif config.get("llm_backend") == "gemma":
+            acceptance += ["--base-url", site["OPENAI_BASE_URL"], "--model", site["OPENAI_MODELS"],
+                           "--token-file", TOKEN, "--engine", engine,
+                           "--container", services(site, config, engine)["Application"]]
         else:
             acceptance += ["--base-url", site.get("SAHAYA_LLM_VERIFY_URL") or site["OPENAI_BASE_URL"],
                            "--model", site["OPENAI_MODELS"]]
         if engine == "podman":
-            for key, name in (("SAHAYA_LOCAL_MING", "ming3-tts"), ("SAHAYA_LOCAL_QWEN", "qwen3-tts"), ("SAHAYA_WITH_VIDEO", "render")):
-                if site.get(key, "true") == "true":
+            for key, name in (("SAHAYA_LOCAL_MING", "ming3-tts"), ("SAHAYA_LOCAL_QWEN", "qwen3-tts"),
+                              ("SAHAYA_WITH_VIDEO", "render"), ("SAHAYA_LOCAL_GEMMA", "llama-gemma")):
+                if site.get(key, "false" if key == "SAHAYA_LOCAL_GEMMA" else "true") == "true":
                     run("podman", "healthcheck", "run", f"{instance}-{name}")
             worker = ("podman", "exec", f"{instance}-app")
         else:
@@ -640,7 +858,9 @@ def operate(action, engine, site, config):
         if site.get("SAHAYA_WITH_ENHANCEMENT") == "true":
             run(*worker, "/opt/conda/bin/python", "services/resemble-enhance/worker.py",
                 "--device", site.get("RESEMBLE_ENHANCE_DEVICE", "cuda"), "--health")
+            print("  Voice enhancement Ready")
         run(*acceptance, env={**os.environ, "SAHAYA_ACCEPTANCE_TOKEN": site.get("OPENAI_API_KEY", "")})
+        print("Inference verification passed.")
     return 0
 
 
@@ -653,7 +873,8 @@ def ensure_assets(site, config):
 
 def main():
     parser = argparse.ArgumentParser(prog="deploy/sahaya", description=__doc__)
-    parser.add_argument("action", choices=["inspect", "install", "setup", "download", "build", "start", "status", "verify", "stop"])
+    parser.add_argument("action", choices=["inspect", "install", "setup", "download", "build", "start", "status", "verify", "restart", "stop"])
+    parser.add_argument("--verbose", action="store_true", help="Show detailed hardware and installer diagnostics")
     parser.add_argument("--engine", choices=["podman", "docker"], help="Container engine, normally selected during setup")
     parser.add_argument("--profile", choices=["production", stack.STAGING_PROFILE], help="Select a pinned local serving profile")
     parser.add_argument("--instance", help="Isolate a new deployment with this container/network name prefix")
@@ -662,6 +883,7 @@ def main():
     parser.add_argument("--reconfigure", action="store_true", help="Select devices and email domain again, preserving credentials")
     parser.add_argument("--rotate-credentials", action="store_true", help="Replace gateway and session credentials")
     args = parser.parse_args()
+    installer.VERBOSE = args.verbose
     if args.action not in ("inspect", "setup", "install") and any((
         args.instance, args.oci_runtime, args.keep_groups, args.reconfigure, args.rotate_credentials, args.profile,
     )):
@@ -670,13 +892,19 @@ def main():
         if args.action == "inspect":
             installer.host_resources()
             installer.host_tools(args.engine or "podman", args.oci_runtime)
-            device_list()
+            device_list(True)
             return 0
         if args.action in ("setup", "install"):
             os.umask(0o077)
+            if args.action == "install":
+                print("\n========================================\n            SAHAYA INSTALLER\n========================================")
+                print("\nStep 1 of 6: Check the server")
             existing = parse_env(read_config_file(SITE)) if SITE.is_file() else {}
             engine = args.engine or existing.get("SAHAYA_DEPLOY_ENGINE", "podman")
-            setup(args.reconfigure, args.rotate_credentials, engine, args.instance, args.oci_runtime, args.keep_groups, args.profile)
+            if args.action == "install":
+                print("Step 2 of 6: Configure Sahaya")
+            setup(args.reconfigure, args.rotate_credentials, engine, args.instance, args.oci_runtime,
+                  args.keep_groups, args.profile, args.verbose)
             if args.action == "setup":
                 site, config = load_deployment(args)
                 if assets.pending(site, config):
@@ -689,28 +917,47 @@ def main():
             return 0
         instance, app, _ = commands(site, engine)
         installer.check_engine(engine, site.get("SAHAYA_PODMAN_RUNTIME", ""))
-        installer.prepare_container_network(engine)
-        if args.action in ("install", "build", "start"):
-            if config.get("managed_llm", True) or config.get("reserved_devices"):
+        if args.action != "status":
+            installer.prepare_container_network(engine, site.get("SAHAYA_PODMAN_RUNTIME", ""))
+        if args.action in ("install", "build", "start", "restart"):
+            if config.get("managed_llm", True) or config.get("gemma_device") or config.get("reserved_devices"):
                 devices = inventory.discover()
                 validate_setup(config, site, devices, site.get("OPENAI_API_KEY"), check_budget=False)
+            if args.action == "install":
+                print("\nStep 3 of 6: Prepare models")
+            if not assets.pending(site, config):
+                print("Reusing verified model files.")
             ensure_assets(site, config)
-        if args.action in ("install", "start") and not images_ready(site, config, engine, instance, app):
-            if not confirm("Required images are missing. Build the selected images now?"):
-                raise SetupError("Image build declined. Run deploy/sahaya build when ready.")
-            operate("build", engine, site, config)
         if args.action == "install":
+            print("\nStep 4 of 6: Prepare container images")
+        if args.action in ("install", "start", "restart"):
+            if not images_ready(site, config, engine, instance, app):
+                if not confirm("Required images are missing. Build the selected images now?"):
+                    raise SetupError("Image build declined. Run deploy/sahaya build when ready.")
+                operate("build", engine, site, config)
+            elif args.action == "install":
+                print("Reusing existing container images.")
+        if args.action == "install":
+            print("\nStep 5 of 6: Start Sahaya")
             if not confirm("Start the selected services and any configured GPU workloads now?"):
                 print("Installation paused. Resume with deploy/sahaya install or start when approved.")
                 return 0
             operate("start", engine, site, config)
-            operate("status", engine, site, config)
-            if confirm("Have the selected services warmed up and are they ready for inference verification?"):
-                operate("verify", engine, site, config)
+            readiness(site, config, engine, wait=True)
+            print("\nStep 6 of 6: Verify the deployment")
+            operate("verify", engine, site, config)
+            print(f"\nInstallation completed successfully. Application: http://localhost:{site.get('SAHAYA_HTTP_PORT', '3000')}")
+            print("Check services: deploy/sahaya status\nStop services:  deploy/sahaya stop")
             return 0
+        if args.action == "restart":
+            if operate("stop", engine, site, config):
+                raise SetupError("Could not stop the deployment. Run deploy/sahaya status before restarting.")
+            return operate("start", engine, site, config)
         return operate(args.action, engine, site, config)
-    except (EOFError, KeyboardInterrupt):
-        parser.exit(1, "\nCancelled.\n")
+    except EOFError:
+        parser.exit(1, "\nInput ended before a choice was made. Rerun to continue.\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "\nInterrupted. Rerun to resume.\n")
     except (SetupError, inventory.InventoryError) as error:
         parser.exit(1, f"{error}\n")
     except FileNotFoundError as error:

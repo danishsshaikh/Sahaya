@@ -115,7 +115,7 @@ services:
       - gpu-gemma
     command:
       - --model
-      - /models/${GEMMA_GGUF_FILE:-gemma.gguf}
+      - /models/gemma.gguf
       - --host
       - 0.0.0.0
       - --port
@@ -124,10 +124,22 @@ services:
       - ${GEMMA_GPU_LAYERS:-99}
       - --ctx-size
       - ${GEMMA_CONTEXT_SIZE:-8192}
+      - --alias
+      - ${GEMMA_SERVED_MODEL:-gemma}
+      - --jinja
+      - --reasoning
+      - 'off'
+      - --parallel
+      - '1'
+      - --fit
+      - 'off'
+      - --no-webui
+    environment:
+      LLAMA_API_KEY: ${OPENAI_API_KEY:-}
     expose:
       - '8080'
     volumes:
-      - ${GEMMA_MODEL_DIR:-./.models/gemma}:/models:ro
+      - ${GEMMA_GGUF_PATH:-${GEMMA_MODEL_DIR:-./.models/gemma}/${GEMMA_GGUF_FILE:-gemma.gguf}}:/models/gemma.gguf:ro
     networks:
       - inference
     healthcheck:

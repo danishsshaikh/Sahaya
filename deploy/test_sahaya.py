@@ -121,12 +121,58 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
         self.assertNotEqual(token, self.token.read_text().strip())
         self.assertEqual(before[self.replicas][0], self.replicas.read_bytes())
 
+    def test_network_confirmation_reprompts_and_probes_cannot_consume_input(self):
+        self.set_inventory(mig=False, capability="7.5")
+        self.fake("nft", "exit 1\n")
+        self.fake("apt-get", "touch nftables_test.deb\n")
+        self.fake("dpkg-deb", """mkdir -p "$3/usr/sbin"
+printf '#!/bin/sh\nprintf "nftables v1.0.0\\n"\n' > "$3/usr/sbin/nft"
+chmod 700 "$3/usr/sbin/nft"
+""")
+        self.fake("podman", '''
+case "$1" in --version) printf 'podman version 6.2.1\n';; --runtime) shift 2;; esac
+case "$1" in
+  info)
+    read -r ignored || true
+    case "$3" in *NetworkBackendInfo*) printf 'netavark 2.1.0\n';; *) printf 'true v2 runc\n';; esac ;;
+  ps) ;;
+esac
+''')
+        declined = self.execute(("No",), succeeds=False)
+        self.assertIn("installation declined", declined)
+        self.assertFalse(self.site.exists())
+        eof = self.execute((), succeeds=False)
+        self.assertIn("Input ended", eof)
+        self.assertNotIn("installation declined", eof)
+        fixture = self.root / "test-gemma.gguf"
+        fixture.write_bytes(b"GGUF" + (3).to_bytes(4, "little") + (1).to_bytes(8, "little") + bytes(8))
+        choices = ("maybe", " Y ", "2", "2", str(fixture), "c", "g", "2", "YeS", "c",
+                   "Y", "", "", "example.edu", "YES")
+        output = self.execute(choices)
+        self.assertIn("Please enter yes or no", output)
+        self.assertIn("Gemma with llama.cpp", output)
+        self.assertNotIn(device(101, "GPU"), output)
+        self.assertTrue((self.root / ".models/tools/nft/usr/sbin/nft").is_file())
+        site = self.read_settings()
+        self.assertEqual(site["OPENAI_BASE_URL"], "http://llama-gemma:8080/v1")
+        self.assertEqual(site["GEMMA_GGUF_PATH"], str(fixture.resolve()))
+        self.assertEqual(site["QWEN3_TTS_DTYPE"], "float16")
+        config = json.loads(self.replicas.read_text())
+        self.assertEqual(config["llm_backend"], "gemma")
+        self.assertEqual(config["shared_devices"], [device(101, "GPU")])
+        self.assertEqual(config["reserved_devices"], [device(101, "GPU")])
+        self.assertNotIn("gemma", cli.assets.selected(site, config))
+        self.assertEqual(stat.S_IMODE(self.token.stat().st_mode), 0o600)
+        before = self.snapshot()
+        self.execute()
+        self.assertEqual(self.snapshot(), before)
+
     def test_two_whole_gpu_config_shares_explicitly_and_uses_cpu_enhancer(self):
         self.set_inventory(mig=False, aliases=False)
         args = ["l", "1", "1", "1", "", "", "0.6", "", "1", "g", "1", "g", "2", "c"]
         output = self.execute(args + ["y", "4096", "", "example.edu", "y"])
         self.assertIn("Estimated peak Ming VRAM", output)
-        self.assertIn("estimated shared peak", output)
+        self.assertIn("Estimated shared peak", output)
         config = json.loads(self.replicas.read_text())
         self.assertEqual(config["shared_devices"], [device(100, "GPU")])
         self.assertEqual(config["reserved_devices"], [device(100, "GPU"), device(101, "GPU")])
@@ -156,7 +202,7 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
         self.set_inventory(mig=False)
         self.fake("nvidia-ctk", "exit 1\n")
         output = self.execute(["l"], succeeds=False)
-        self.assertIn("no matching CDI name", output)
+        self.assertIn("not selectable", output)
         self.assertIn("No selectable GPU", output)
         self.assertFalse(self.site.exists())
 

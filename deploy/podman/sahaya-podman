@@ -79,7 +79,7 @@ MODE=${MODE:-$(env_value SAHAYA_MODE basic)}
 case "$MODE" in basic | ming | tts | gemma-ming | full) ;; *) printf 'Unsupported mode: %s\n' "$MODE" >&2; exit 2 ;; esac
 
 needs_ming() { [[ $(env_value SAHAYA_LOCAL_MING true) == true ]] && [[ "$MODE" == ming || "$MODE" == tts || "$MODE" == gemma-ming || "$MODE" == full ]]; }
-needs_gemma() { [[ "$MODE" == gemma-ming || "$MODE" == full ]]; }
+needs_gemma() { [[ $(env_value SAHAYA_LOCAL_GEMMA false) == true || "$MODE" == gemma-ming || "$MODE" == full ]]; }
 needs_qwen() { [[ $(env_value SAHAYA_LOCAL_QWEN true) == true ]] && [[ "$MODE" == tts || "$MODE" == full ]]; }
 with_postgres() { [[ $(env_value SAHAYA_WITH_POSTGRES false) == true ]]; }
 with_video() { [[ $(env_value SAHAYA_WITH_VIDEO false) == true ]]; }
@@ -261,19 +261,30 @@ run_qwen() {
 
 run_gemma() {
   local model_dir model_file device image
+  local mount extra=()
   model_dir=$(resolve_path "$(env_value GEMMA_MODEL_DIR "$ROOT_DIR/.models/gemma")")
   model_file=$(env_value GEMMA_GGUF_FILE gemma.gguf)
   device=$(env_value PODMAN_GEMMA_GPU_DEVICE)
   image=$(env_value LLAMA_CPP_IMAGE ghcr.io/ggml-org/llama.cpp:server-cuda)
+  mount="$model_dir:/models:ro"
+  if [[ $(env_value SAHAYA_LOCAL_GEMMA false) == true ]]; then
+    model_file=gemma.gguf
+    mount="$(env_value GEMMA_GGUF_PATH):/models/$model_file:ro"
+    export LLAMA_API_KEY
+    LLAMA_API_KEY=$(env_value OPENAI_API_KEY)
+    [[ -n "$LLAMA_API_KEY" ]] || { printf 'The Gemma service needs its generated private key. Run deploy/sahaya setup.\n' >&2; exit 1; }
+    extra=(--alias "$(env_value OPENAI_MODELS)" --jinja --reasoning off --parallel 1 --fit off --no-webui)
+  fi
   gpu_args "$device"
   podman_with_runtime run --detach --pull=never --name "$INSTANCE-llama-gemma" --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias llama-gemma \
-    "${GPU_ARGS[@]}" --volume "$model_dir:/models:ro" \
+    "${GPU_ARGS[@]}" --volume "$mount" --env LLAMA_API_KEY \
     --health-cmd 'curl --fail --silent http://127.0.0.1:8080/health' \
     --health-interval 15s --health-timeout 5s --health-retries 20 --health-start-period 120s \
     "$image" --model "/models/$model_file" --host 0.0.0.0 --port 8080 \
     --n-gpu-layers "$(env_value GEMMA_GPU_LAYERS 99)" \
-    --ctx-size "$(env_value GEMMA_CONTEXT_SIZE 8192)" >/dev/null
+    --ctx-size "$(env_value GEMMA_CONTEXT_SIZE 8192)" ${extra[@]+"${extra[@]}"} >/dev/null
+  unset LLAMA_API_KEY
 }
 
 run_postgres() {
@@ -343,6 +354,16 @@ run_app() {
   podman_with_runtime "${args[@]}" ${PODMAN_APP_LIMITS[@]+"${PODMAN_APP_LIMITS[@]}"} "$APP_IMAGE" >/dev/null
 }
 
+start_service() {
+  local name=$1
+  shift
+  if [[ ${SAHAYA_RESUME_RUNNING:-false} == true &&
+    $(podman container inspect --format '{{.State.Running}}' "$INSTANCE-$name" 2>/dev/null || true) == true ]]; then
+    return
+  fi
+  "$@"
+}
+
 start_stack() {
   require_podman
   local scope=()
@@ -355,12 +376,12 @@ start_stack() {
   ensure_network "$APP_NETWORK"
   ensure_network "$INFERENCE_NETWORK" --internal
   if with_video; then ensure_network "$RENDER_NETWORK" --internal; fi
-  if needs_gemma; then run_gemma; fi
-  if needs_ming; then run_ming; fi
-  if needs_qwen; then run_qwen; fi
-  if with_postgres; then run_postgres; fi
-  if with_video; then run_render; fi
-  if [[ "$COMMAND" == start ]]; then run_app; fi
+  if needs_gemma; then start_service llama-gemma run_gemma; fi
+  if needs_ming; then start_service ming3-tts run_ming; fi
+  if needs_qwen; then start_service qwen3-tts run_qwen; fi
+  if with_postgres; then start_service postgres run_postgres; fi
+  if with_video; then start_service render run_render; fi
+  if [[ "$COMMAND" == start ]]; then start_service app run_app; fi
   printf 'Sahaya started. Check readiness with: %s status\n' "$0"
 }
 

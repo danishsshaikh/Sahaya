@@ -4,13 +4,13 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 tools="$root/.models/tools"
 managed="$tools/python/bin/python"
 for candidate in "$managed" python3 python3.14 python3.13 python3.12 python3.11 python3.10; do
-  if "$candidate" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
+  if "$candidate" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' </dev/null >/dev/null 2>&1; then
     exec "$candidate" "$root/deploy/sahaya.py" "$@"
   fi
 done
 
-case "${1:-}" in
-  setup|install) ;;
+case " $* " in
+  *" setup "*|*" install "*) ;;
   *)
     printf '%s\n' 'Python 3.10+ is missing. Setup or install can provision a private interpreter on Linux.' >&2
     exit 1
@@ -20,12 +20,19 @@ if [ "$(uname -s)" != Linux ]; then
   printf '%s\n' 'Automatic Python bootstrap requires Linux. Use an account-local Python 3.10+ elsewhere.' >&2
   exit 1
 fi
-printf '%s' 'Install a private Python 3.11 under this checkout? [y/N] '
-read -r answer || exit 1
-case "$answer" in
-  y|Y|yes|YES) ;;
-  *) printf '%s\n' 'Python installation declined.' >&2; exit 1 ;;
-esac
+trap 'printf "\nInstallation interrupted. Rerun to resume.\n" >&2; exit 130' INT
+while :; do
+  printf '%s' 'Install a private Python 3.11 for Sahaya? [y/N] '
+  if ! read -r answer; then
+    printf '\nInput ended before Python installation was confirmed.\n' >&2
+    exit 1
+  fi
+  case "$answer" in
+    [yY]|[yY][eE][sS]) break ;;
+    ''|[nN]|[nN][oO]) printf '%s\n' 'Python installation declined.' >&2; exit 1 ;;
+    *) printf '%s\n' 'Please enter yes or no.' ;;
+  esac
+done
 
 umask 077
 mkdir -p "$tools"
@@ -51,7 +58,7 @@ if [ -z "$uv_path" ]; then
   trap 'rm -f "$stage/uv" "$stage/uv.tar.gz"; rmdir "$stage"' EXIT
   curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
     --retry 2 --connect-timeout 15 --max-time 180 \
-    "https://github.com/astral-sh/uv/releases/download/$version/$artifact.tar.gz" -o "$stage/uv.tar.gz"
+    "https://github.com/astral-sh/uv/releases/download/$version/$artifact.tar.gz" -o "$stage/uv.tar.gz" </dev/null
   printf '%s  %s\n' "$digest" "$stage/uv.tar.gz" | sha256sum -c -
   tar -xzf "$stage/uv.tar.gz" -C "$stage" --strip-components=1 "$artifact/uv"
   "$stage/uv" --version
@@ -64,6 +71,6 @@ fi
 
 export UV_PYTHON_INSTALL_DIR="$tools/python-dist"
 export UV_CACHE_DIR="$tools/uv-cache"
-"$uv_path" python install 3.11 --no-bin
-"$uv_path" venv --allow-existing --python 3.11 "$tools/python"
+"$uv_path" python install 3.11 --no-bin </dev/null
+"$uv_path" venv --allow-existing --python 3.11 "$tools/python" </dev/null
 exec "$managed" "$root/deploy/sahaya.py" "$@"

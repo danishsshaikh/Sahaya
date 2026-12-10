@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 import hashlib
 
@@ -19,6 +21,7 @@ TOOLS = ROOT / ".models" / "tools"
 HF_VERSION = "1.13.0"
 HF_REQUIREMENTS = (f"huggingface_hub=={HF_VERSION}", "click==8.3.1")
 NODE_VERSION = "22.22.3"
+VERBOSE = False
 
 
 class SetupError(Exception):
@@ -26,11 +29,69 @@ class SetupError(Exception):
 
 
 def run(*command, check=True, **options):
+    # Subprocesses do not own the installer's input. Some tools probe or read
+    # inherited stdin even when their output is captured.
+    if "input" not in options:
+        options.setdefault("stdin", subprocess.DEVNULL)
     return subprocess.run(command, cwd=ROOT, check=check, text=True, **options)
 
 
+def logged(label, *command, env=None, secrets=()):
+    directory = ROOT / ".models/logs"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    sensitive = re.compile(r"token|secret|authorization|password|api[_-]?key", re.IGNORECASE)
+    environment = os.environ if env is None else env
+    hidden = sorted({value for value in (*secrets, *(val for key, val in environment.items() if sensitive.search(key)))
+                     if value and len(value) >= 6}, key=len, reverse=True)
+    started = time.monotonic()
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="install-", suffix=".log",
+                                     dir=directory, delete=False) as log:
+        print(f"{label}. Details: {Path(log.name).relative_to(ROOT)}", flush=True)
+        with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+            def record():
+                for line in process.stdout:
+                    for value in hidden:
+                        line = line.replace(value, "[redacted]")
+                    line = re.sub(r"(?i)(bearer\s+)[^\s,]+|https?://[^/\s@]+:[^/\s@]+@",
+                                  "[redacted]", line)
+                    log.write(line)
+                    log.flush()
+                    if VERBOSE or line.startswith(("Downloading ", "Reused ")):
+                        print(line.rstrip(), flush=True)
+
+            reader = threading.Thread(target=record, daemon=True)
+            reader.start()
+            try:
+                while True:
+                    try:
+                        result = process.wait(timeout=20)
+                        break
+                    except subprocess.TimeoutExpired:
+                        print(f"  {label} ({round(time.monotonic() - started)}s elapsed)", flush=True)
+            except KeyboardInterrupt:
+                process.terminate()
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                raise
+            finally:
+                reader.join(timeout=5)
+        if result:
+            raise SetupError(f"{label} failed (exit {result}). Review the local log, fix the reported issue, and rerun.")
+    print(f"  Done in {round(time.monotonic() - started)}s.", flush=True)
+
+
 def confirm(question):
-    return input(f"{question} [y/N] ").strip().lower() in {"y", "yes"}
+    while True:
+        answer = input(f"{question} [y/N] ").strip().casefold()
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"", "n", "no"}:
+            return False
+        print("Please enter yes or no.")
 
 
 def output(*command):
@@ -139,11 +200,19 @@ def check_engine(engine, runtime=""):
     if engine == "podman":
         if version("podman", "--version") < (4, 4, 0):
             raise SetupError("Rootless Podman 4.4+ is required. Ask the administrator to provision a supported Podman on this distribution.")
-        command = ("podman", "--runtime", runtime) if runtime else ("podman",)
-        info = output(*command, "info", "--format", "{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.OCIRuntime.Name}}")
-        if info.split()[:2] != ["true", "v2"]:
-            raise SetupError("Podman must report rootless cgroup v2. Check podman info, the selected runtime, and the user namespace setup.")
-        return info.split()[2]
+        probe_image = output("podman", "image", "inspect", "--format", "{{.Id}}", "docker.io/library/node:22-alpine")
+        # A runtime can appear in podman info while rejecting the OCI bundle
+        # version. Test an already cached image without a network or devices.
+        candidates = (runtime,) if runtime else (("", "runc", "crun") if probe_image else ("runc", "", "crun"))
+        for selected in candidates:
+            command = ("podman", "--runtime", selected) if selected else ("podman",)
+            fields = output(*command, "info", "--format", "{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.OCIRuntime.Name}}").split()
+            if len(fields) == 3 and fields[:2] == ["true", "v2"]:
+                if probe_image and not output(*command, "run", "--rm", "--pull=never", "--network", "none",
+                                              "--entrypoint", "/bin/echo", probe_image, "ready"):
+                    continue
+                return fields[2]
+        raise SetupError("Podman could not use rootless cgroup v2 with an available OCI runtime. Ask the administrator to check user namespaces and cgroup delegation.")
     if version("docker", "compose", "version", "--short") < (2, 24, 0):
         raise SetupError("Docker Compose 2.24+ is required. With the configured Docker apt repository, ask the administrator to run: sudo apt-get install docker-compose-plugin docker-buildx-plugin")
     if not output("docker", "buildx", "version") or not output("docker", "version", "--format", "{{.Server.Version}}"):
@@ -151,7 +220,7 @@ def check_engine(engine, runtime=""):
     return ""
 
 
-def prepare_container_network(engine):
+def prepare_container_network(engine, runtime=""):
     if engine != "podman":
         return
     managed = TOOLS / "nft" / "usr" / "sbin" / "nft"
@@ -160,19 +229,22 @@ def prepare_container_network(engine):
         return
     if output("nft", "--version"):
         return
-    backend = output("podman", "info", "--format", "{{.Host.NetworkBackendInfo.Version}}")
+    command = ("podman", "--runtime", runtime) if runtime else ("podman",)
+    backend = output(*command, "info", "--format", "{{.Host.NetworkBackendInfo.Version}}")
     match = re.search(r"netavark\s+(\d+)\.", backend)
     if not match or int(match[1]) < 2:
         return
     if not shutil.which("apt-get") or not shutil.which("dpkg-deb"):
         raise SetupError("Netavark needs a working nft executable. Ask the host administrator to install nftables.")
-    if not confirm("Netavark cannot find nft. Extract the distribution package into this checkout without sudo?"):
-        raise SetupError("Private nftables installation declined.")
+    print("Sahaya needs a small networking utility (nftables). It can be installed privately without administrator access.")
+    if not confirm("Install the networking utility now?"):
+        raise SetupError("Networking utility installation declined. Rerun when ready to install it.")
     destination = managed.parents[2]
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".package-", dir=destination) as tmp:
         result = subprocess.run(
             ["apt-get", "download", "nftables"], cwd=tmp, check=False, timeout=120,
+            stdin=subprocess.DEVNULL,
         )
         packages = list(Path(tmp).glob("nftables_*.deb"))
         if result.returncode or len(packages) != 1:
@@ -211,13 +283,17 @@ def host_tools(engine, runtime=""):
         print(result or "Podman host details unavailable.")
 
 
-def check_host_ports(ports):
+def busy_ports(ports):
     listening = output("ss", "-H", "-ltn").splitlines()
     occupied = set()
     for entry in listening:
         fields = entry.split()
         if len(fields) > 3 and ":" in fields[3]:
             occupied.add(fields[3].rsplit(":", 1)[-1])
-    conflicts = sorted(set(map(str, ports)) & occupied)
+    return sorted(set(map(str, ports)) & occupied)
+
+
+def check_host_ports(ports):
+    conflicts = busy_ports(ports)
     if conflicts:
         raise SetupError("Listening host ports already in use: " + ", ".join(conflicts) + ". Choose unused ports.")
