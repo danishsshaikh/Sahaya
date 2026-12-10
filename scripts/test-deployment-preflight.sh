@@ -21,6 +21,7 @@ case "${1:-}" in
   compose) exit 1 ;;
   network) [[ ${2:-} != exists || ${SAHAYA_TEST_NETWORK_EXISTS:-${SAHAYA_TEST_EXISTING:-false}} == true ]] ;;
   container) [[ ${2:-} != exists || ${SAHAYA_TEST_EXISTING:-false} == true ]] ;;
+  run) if [[ "$*" == *'--entrypoint nvidia-smi'* ]]; then printf '%s\n' "${SAHAYA_TEST_GPU_OUTPUT:-}"; fi ;;
   ps) printf '%s\n' "${SAHAYA_TEST_RUNNING_NAMES:-}" ;;
   unshare) shift; exec "$@" ;;
   *) exit 0 ;;
@@ -128,6 +129,37 @@ launcher() {
 launcher basic basic start >/dev/null
 grep -q '^run .*--name sahaya-app .*--replace ' "$SAHAYA_TEST_TRACE"
 grep -Fq -- '--health-cmd wget -q -O /dev/null http://127.0.0.1:3000/api/health --health-interval 15s' "$SAHAYA_TEST_TRACE"
+cat >"$TEST_DIR/bin/timeout" <<'EOF'
+#!/bin/sh
+shift
+exec "$@"
+EOF
+chmod +x "$TEST_DIR/bin/timeout"
+cp "$TEST_DIR/basic.env" "$TEST_DIR/guided.env"
+cat >>"$TEST_DIR/guided.env" <<EOF
+SAHAYA_LOCAL_GEMMA=true
+GEMMA_GGUF_PATH=$TEST_DIR/models/gemma/gemma.gguf
+GEMMA_GPU_DEVICE=GPU-12345678-0000-0000-0000-000000000001
+PODMAN_GEMMA_GPU_DEVICE=nvidia.com/gpu=0
+LLAMA_CPP_IMAGE=local-test-image
+OPENAI_API_KEY=do-not-log-this
+OPENAI_MODELS=gemma-test
+EOF
+: >"$SAHAYA_TEST_TRACE"
+if SAHAYA_RESUME_RUNNING=true SAHAYA_TEST_GPU_OUTPUT='GPU 0: fixture (UUID: GPU-12345678-0000-0000-0000-000000000002)' \
+  launcher basic guided start >"$TEST_DIR/error" 2>&1; then
+  printf 'Expected startup to refuse a container with the wrong GPU.\n' >&2
+  exit 1
+fi
+grep -Fq 'different allocation' "$TEST_DIR/error"
+! grep -q -- ' --detach ' "$SAHAYA_TEST_TRACE"
+SAHAYA_RESUME_RUNNING=true SAHAYA_TEST_GPU_OUTPUT='GPU 0: fixture (UUID: GPU-12345678-0000-0000-0000-000000000001)' \
+  launcher basic guided start >/dev/null
+grep -Fq -- '--network none --device nvidia.com/gpu=0 --env NVIDIA_VISIBLE_DEVICES=void' "$SAHAYA_TEST_TRACE"
+grep -Fq -- '--name sahaya-llama-gemma' "$SAHAYA_TEST_TRACE"
+! grep -Fq -- 'do-not-log-this' "$SAHAYA_TEST_TRACE"
+: >"$SAHAYA_TEST_TRACE"
+launcher basic basic start >/dev/null
 touch "$TEST_DIR/data/app/existing-classroom"
 SAHAYA_TEST_EXISTING=true launcher basic basic start >/dev/null
 test -f "$TEST_DIR/data/app/existing-classroom"

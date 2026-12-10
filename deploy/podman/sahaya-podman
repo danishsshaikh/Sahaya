@@ -195,7 +195,7 @@ ensure_network() {
 
 gpu_args() {
   local device=$1
-  GPU_ARGS=(--device "$device" --security-opt label=disable)
+  GPU_ARGS=(--device "$device" --env NVIDIA_VISIBLE_DEVICES=void --security-opt label=disable)
   if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then
     GPU_ARGS+=(--group-add keep-groups)
   fi
@@ -209,7 +209,7 @@ run_ming() {
   GPU_ARGS=()
   local cpu_env=()
   if [[ "$placement" == cpu ]]; then
-    cpu_env=(--env "OMP_NUM_THREADS=$(env_value SAHAYA_VOICE_CPU_THREADS 6)")
+    cpu_env=(--env NVIDIA_VISIBLE_DEVICES=void --env "OMP_NUM_THREADS=$(env_value SAHAYA_VOICE_CPU_THREADS 6)")
   else
     gpu_args "$device"
   fi
@@ -329,6 +329,7 @@ run_app() {
     --network "$APP_NETWORK" --network "$INFERENCE_NETWORK"
     --publish "$bind:$port:3000"
     --env-file "$ENV_FILE"
+    --env NVIDIA_VISIBLE_DEVICES=void
     --env OPENMAIC_AUTH_DATA_DIR=/app/data/auth
     --env VOICE_CLONING_STORAGE_DIR=/app/data/voice-cloning
     --env TEACHING_VOICE_JOB_ARTIFACT_DIR=/app/data/voice-cloning/teaching-voice-job-artifacts-v1
@@ -364,12 +365,47 @@ start_service() {
   "$@"
 }
 
+probe_selected_gpu() {
+  local role=$1 device=$2 uuid=$3 image=$4 visible kind
+  local command=(podman)
+  if [[ -n "$PODMAN_OCI_RUNTIME" ]]; then command+=(--runtime "$PODMAN_OCI_RUNTIME"); fi
+  gpu_args "$device"
+  if ! visible=$(timeout 25 "${command[@]}" run --rm --pull=never --network none \
+    "${GPU_ARGS[@]}" --entrypoint nvidia-smi "$image" -L); then
+    printf 'Cannot access the selected %s GPU inside its container. Ask the administrator to check CDI and device permissions.\n' "$role" >&2
+    return 1
+  fi
+  kind=${uuid%%-*}
+  visible=$(grep -oE "\(UUID: $kind-[0-9a-fA-F-]+\)" <<<"$visible" || true)
+  if [[ "$visible" != "(UUID: $uuid)" ]]; then
+    printf 'The %s container sees a different allocation than expected. Check CDI before starting workloads.\n' "$role" >&2
+    return 1
+  fi
+  printf 'Verified container access for %s.\n' "$role"
+}
+
+verify_selected_gpus() {
+  if needs_gemma; then
+    probe_selected_gpu Gemma "$(env_value PODMAN_GEMMA_GPU_DEVICE)" "$(env_value GEMMA_GPU_DEVICE)" "$(env_value LLAMA_CPP_IMAGE)"
+  fi
+  if needs_ming && [[ $(env_value MING3_TTS_DEVICE cuda:0) != cpu ]]; then
+    probe_selected_gpu Ming "$(env_value PODMAN_MING_GPU_DEVICE)" "$(env_value MING3_GPU_DEVICE)" "$MING_IMAGE"
+  fi
+  if needs_qwen; then
+    probe_selected_gpu 'Qwen TTS' "$(env_value PODMAN_QWEN_GPU_DEVICE)" "$(env_value QWEN3_TTS_GPU_DEVICE)" "$QWEN_IMAGE"
+  fi
+  if [[ $(env_value SAHAYA_WITH_ENHANCEMENT false) == true && $(env_value RESEMBLE_ENHANCE_DEVICE cuda) == cuda* ]]; then
+    probe_selected_gpu 'Resemble Enhance' "$(env_value PODMAN_ENHANCE_GPU_DEVICE)" "$(env_value ENHANCE_GPU_DEVICE)" "$APP_IMAGE"
+  fi
+}
+
 start_stack() {
   require_podman
   local scope=()
   if [[ "$COMMAND" == models-start ]]; then scope+=(--models-only); fi
   "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR" ${scope[@]+"${scope[@]}"}
   load_podman_options
+  if [[ ${SAHAYA_RESUME_RUNNING:-false} == true ]]; then verify_selected_gpus; fi
   # Podman's :U mount owns the app and database directories after the first run.
   (umask 077; mkdir -p "$DATA_DIR/app" "$DATA_DIR/cache/huggingface" "$DATA_DIR/postgres")
   chmod 700 "$DATA_DIR"

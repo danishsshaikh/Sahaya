@@ -59,9 +59,12 @@ if [ -z "$uv_path" ]; then
   curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
     --retry 2 --connect-timeout 15 --max-time 180 \
     "https://github.com/astral-sh/uv/releases/download/$version/$artifact.tar.gz" -o "$stage/uv.tar.gz" </dev/null
-  printf '%s  %s\n' "$digest" "$stage/uv.tar.gz" | sha256sum -c -
+  printf '%s  %s\n' "$digest" "$stage/uv.tar.gz" | sha256sum -c --status - || {
+    printf '%s\n' 'The Python installer download did not pass its checksum check.' >&2
+    exit 1
+  }
   tar -xzf "$stage/uv.tar.gz" -C "$stage" --strip-components=1 "$artifact/uv"
-  "$stage/uv" --version
+  "$stage/uv" --version >/dev/null
   mv "$stage/uv" "$tools/uv"
   rm "$stage/uv.tar.gz"
   rmdir "$stage"
@@ -71,6 +74,15 @@ fi
 
 export UV_PYTHON_INSTALL_DIR="$tools/python-dist"
 export UV_CACHE_DIR="$tools/uv-cache"
-"$uv_path" python install 3.11 --no-bin </dev/null
-"$uv_path" venv --allow-existing --python 3.11 "$tools/python" </dev/null
+mkdir -p "$root/.models/logs"
+log=$(mktemp "$root/.models/logs/python-XXXXXX.log")
+printf '%s\n' 'Preparing private Python tooling.'
+if ! {
+  "$uv_path" python install 3.11 --no-bin &&
+  "$uv_path" venv --allow-existing --python 3.11 "$tools/python"
+} </dev/null >"$log" 2>&1; then
+  printf 'Python setup failed. See %s and rerun the installer.\n' "${log#"$root/"}" >&2
+  exit 1
+fi
+printf '%s\n' 'Private Python is ready.'
 exec "$managed" "$root/deploy/sahaya.py" "$@"

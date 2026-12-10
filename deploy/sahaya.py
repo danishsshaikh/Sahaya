@@ -132,6 +132,7 @@ def owns_name(name, instance):
 
 
 def gemma_path(path):
+    path = path.resolve()
     if not path.is_absolute() or re.search(r"[\r\n\t#:,'\"$]", str(path)):
         raise SetupError("Use an absolute GGUF path without quotes, colons, commas or shell syntax.")
     try:
@@ -143,7 +144,15 @@ def gemma_path(path):
             raise ValueError()
     except (OSError, ValueError):
         raise SetupError("The selected file is not a readable Gemma-compatible GGUF checkpoint.") from None
-    return path.resolve()
+    return path
+
+
+def gemma_memory(path):
+    return max(8192, math.ceil(path.stat().st_size / 2**20) + 1536) if path.is_file() else 8192
+
+
+def gemma_checkpoint_name(path):
+    return not re.search(r"(?:^|[-_.])(?:mmproj|mtp)(?:[-_.]|$)", path.name, re.IGNORECASE)
 
 
 def select_gemma(previous):
@@ -151,7 +160,7 @@ def select_gemma(previous):
              Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "hub")
     candidates = sorted({path.resolve() for root in roots if root.is_dir()
                          for pattern in ("*gemma*/*.gguf", "*gemma*/snapshots/*/*.gguf", "gemma*.gguf")
-                         for path in root.glob(pattern) if path.is_file()})
+                         for path in root.glob(pattern) if path.is_file() and gemma_checkpoint_name(path)})
     if previous:
         candidates = [Path(previous)] + [path for path in candidates if str(path) != previous]
     print("Gemma checkpoint")
@@ -229,7 +238,7 @@ def configure_allocations(config, site, devices, instance, engine):
         path, download = select_gemma(site.get("GEMMA_GGUF_PATH"))
         assigned[device.uuid] = device
         llm_devices.add(device.uuid)
-        config.update(gemma_device=device.uuid, gemma_memory_mib=8192)
+        config.update(gemma_device=device.uuid, gemma_memory_mib=gemma_memory(path))
         edits.update(SAHAYA_JOIN_LLM_NETWORK="false", SAHAYA_LOCAL_GEMMA="true",
                      GEMMA_GGUF_PATH=str(path), GEMMA_DOWNLOAD=str(download).lower(),
                      GEMMA_GPU_DEVICE=device.uuid, PODMAN_GEMMA_GPU_DEVICE=device.aliases[0], GEMMA_SERVED_MODEL=assets.GEMMA_MODEL,
@@ -412,7 +421,7 @@ def read_config_file(path):
     return path.read_bytes().decode()
 
 
-def validate_setup(config, site, devices, token, check_budget=True):
+def validate_setup(config, site, devices, token, check_budget=True, running_roles=()):
     if not DOMAIN.fullmatch(site.get("OPENMAIC_ALLOWED_EMAIL_DOMAIN", "").lower()):
         raise SetupError("The signup domain is invalid. Run setup --reconfigure.")
     if len(site.get("OPENMAIC_SESSION_SIGNING_SECRET", "")) < 32:
@@ -438,6 +447,7 @@ def validate_setup(config, site, devices, token, check_budget=True):
             raise SetupError("The local Gemma configuration is inconsistent. Run setup --reconfigure.")
         if site.get("GEMMA_DOWNLOAD") != "true":
             gemma_path(Path(site["GEMMA_GGUF_PATH"]))
+    gemma_estimate = gemma_memory(Path(site["GEMMA_GGUF_PATH"])) if gemma else 0
     llm = ({uuid for replica in config["replicas"] for uuid in replica["devices"]} if local
            else {config["gemma_device"]} if gemma else set())
     budgets = {}
@@ -476,8 +486,9 @@ def validate_setup(config, site, devices, token, check_budget=True):
         minimum = 7.5 if gemma or stack.is_staging(config) else 9
         if uuid in llm and item.capability and float(item.capability) < minimum:
             raise SetupError(f"The selected local serving profile requires CUDA compute capability {minimum}.")
-        if uuid in llm and check_budget and item.free is not None and (gemma or item.total is not None):
-            required = config["gemma_memory_mib"] if gemma else math.ceil(item.total * config["gpu_memory_utilization"])
+        if (uuid in llm and check_budget and "AI model" not in running_roles
+                and item.free is not None and (gemma or item.total is not None)):
+            required = gemma_estimate if gemma else math.ceil(item.total * config["gpu_memory_utilization"])
             if item.free < required:
                 raise SetupError(f"The selected AI GPU has {item.free} MiB free and needs an estimated {required} MiB. Free your own allocation or select a different device.")
         workers = budgets.get(uuid, [])
@@ -487,10 +498,16 @@ def validate_setup(config, site, devices, token, check_budget=True):
             if item.total is None or (check_budget and item.free is None):
                 raise SetupError("No memory telemetry is available for the shared GPU.")
             estimate = sum(cost for _, cost in workers)
+            additional = sum(cost for role, cost in workers if role not in running_roles)
             if uuid in llm:
-                estimate += config["gemma_memory_mib"] if gemma else math.ceil(item.total * config["gpu_memory_utilization"])
-            if estimate > item.total or (check_budget and estimate > item.free):
-                raise SetupError(f"Estimated shared demand on {uuid} is {estimate} MiB, exceeding {item.free if check_budget else item.total} MiB. Use separate resources or revise allocations.")
+                model_budget = gemma_estimate if gemma else math.ceil(item.total * config["gpu_memory_utilization"])
+                estimate += model_budget
+                if "AI model" not in running_roles:
+                    additional += model_budget
+            if estimate > item.total:
+                raise SetupError(f"Estimated shared demand is {estimate} MiB, exceeding {item.total} MiB total. Use separate resources or revise allocations.")
+            if check_budget and additional > item.free:
+                raise SetupError(f"Starting the remaining services needs an estimated {additional} MiB, exceeding {item.free} MiB free. Release capacity or revise allocations.")
             print(f"Estimated shared peak: {estimate} MiB. Confirm actual peak under concurrent load.")
 
 
@@ -560,7 +577,7 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     keep_groups = keep_groups or site.get("PODMAN_KEEP_GROUPS") == "true"
     if engine == "docker" and (runtime or keep_groups):
         raise SetupError("Custom Podman runtime/group options require --engine podman.")
-    engine_runtime = installer.check_engine(engine, runtime)
+    engine_runtime = installer.check_engine(engine, runtime, probe=True)
     runtime = runtime or engine_runtime
     installer.prepare_container_network(engine, runtime)
     if keep_groups and engine_runtime != "crun":
@@ -591,8 +608,17 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     if site_text is None:
         occupied = active_names(engine, include_stopped=True)
         proposed = f"sahaya-{re.sub(r'[^a-z0-9-]', '-', ROOT.name.lower())[:24].strip('-') or 'app'}"
-        while any(owns_name(name, instance) for name in occupied):
-            instance = input(f"Deployment name is already in use. Choose another [{proposed}]: ").strip() or proposed
+        def in_use(name):
+            data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / name
+            networks = ([f"{name}-{suffix}" for suffix in ("app", "inference", "render", "llm")] if engine == "podman"
+                        else [f"{name}_{suffix}" for suffix in ("default", "inference", "render")])
+            return (any(owns_name(existing, name) for existing in occupied) or (engine == "podman" and data.exists())
+                    or any(installer.output(engine, "network", "inspect", "--format", "{{.Name}}", network)
+                           for network in networks))
+        while in_use(instance):
+            if proposed == instance:
+                proposed = f"{proposed[:27]}-new"
+            instance = input(f"That deployment name, network or data directory already exists. Choose another [{proposed}]: ").strip() or proposed
             if not INSTANCE_NAME.fullmatch(instance):
                 raise SetupError("Use a lowercase deployment name with letters, numbers and hyphens.")
         running = False
@@ -756,7 +782,7 @@ def readiness(site, config, engine, wait=False):
             status = info.get("Status")
             health = (info.get("Health") or {}).get("Status")
             if status == "running":
-                if engine == "podman" and health != "healthy" and (
+                if engine == "podman" and health != "healthy" and wait and (
                     role != "AI model" or config.get("llm_backend") == "gemma"
                 ):
                     if run(engine, "healthcheck", "run", name, check=False, capture_output=True).returncode == 0:
@@ -798,8 +824,12 @@ def operate(action, engine, site, config):
             return 0
         devices = inventory.discover() if (local_llm or config.get("gemma_device") or config.get("reserved_devices")) else {}
         expected = {f"{instance}-llm-gateway", *(f"{instance}-vllm-{index}" for index in range(1, len(config["replicas"]) + 1))}
-        active_gpu = names & {f"{instance}-llama-gemma", f"{instance}-qwen3-tts", f"{instance}-ming3-tts"}
-        validate_setup(config, site, devices, site.get("OPENAI_API_KEY"), check_budget=not (expected <= names or active_gpu))
+        running_roles = {role for role, name in services(site, config, engine).items() if name in names}
+        if local_llm and not expected <= names:
+            running_roles.discard("AI model")
+        if "Application" in running_roles:
+            running_roles.add("Resemble Enhance")
+        validate_setup(config, site, devices, site.get("OPENAI_API_KEY"), running_roles=running_roles)
         if config.get("llm_backend") == "gemma":
             gemma_path(Path(site["GEMMA_GGUF_PATH"]))
         if not {f"{instance}-app", f"{instance}-openmaic-1"} & names:

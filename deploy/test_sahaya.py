@@ -215,8 +215,57 @@ esac
         self.assertIn("Restore .env.site", self.execute(succeeds=False))
         self.assertEqual(self.environment.read_text(), "OPENAI_API_KEY=existing\n")
 
+    def test_busy_app_port_prompts_for_an_unused_port(self):
+        self.set_inventory(mig=False, capability="7.5")
+        self.fake("ss", "echo 'LISTEN 0 5 127.0.0.1:13000 0.0.0.0:*'\n")
+        answers = ["", "", "", "", "", "18000", "2", "s", "s", "s", "", "13009", "example.edu", "y"]
+        output = self.execute(answers, "--profile", "tyrone-t4", "--instance", "fixture-stage")
+        self.assertIn("Port already in use: 13000", output)
+        self.assertEqual(self.read_settings()["SAHAYA_HTTP_PORT"], "13009")
+
 
 class Validation(unittest.TestCase):
+    def test_runtime_fallback_tests_a_cached_image_without_a_network(self):
+        def output(*command):
+            if command[1] == "--version":
+                return "podman version 6.2.1"
+            if command[1] == "image":
+                return "sha256:fixture"
+            if "info" in command:
+                return "true v2 " + ("runc" if "--runtime" in command else "crun")
+            if "run" in command:
+                self.assertIn("--pull=never", command)
+                self.assertEqual(command[command.index("--network") + 1], "none")
+                self.assertNotIn("--device", command)
+                return "ready" if "runc" in command else ""
+            self.fail(command)
+
+        with patch.object(cli.installer, "output", side_effect=output):
+            self.assertEqual(cli.installer.check_engine("podman", probe=True), "runc")
+
+    def test_reuses_verified_checkpoint_bytes_without_copying(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = root / "prior"
+            cached = cache / "fake/model.safetensors"
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"fixture")
+            model = cli.assets.Model("test/model", "pinned", "fake", ("model.safetensors",))
+            with patch.object(cli.assets, "ROOT", root):
+                stats = cached.stat()
+                (cache / model.marker.name).write_text(json.dumps({
+                    cached.name: [stats.st_size, stats.st_mtime_ns],
+                }))
+                cli.assets.reuse(model, cache)
+                self.assertTrue(cli.assets.verified(model))
+                self.assertEqual((model.snapshot / cached.name).stat().st_ino, stats.st_ino)
+                self.assertEqual(cached.read_bytes(), b"fixture")
+
+    def test_gemma_selection_excludes_projection_and_draft_artifacts(self):
+        self.assertTrue(cli.gemma_checkpoint_name(Path("model-Q4.gguf")))
+        self.assertFalse(cli.gemma_checkpoint_name(Path("gemma-assistant-MTP-Q8.gguf")))
+        self.assertFalse(cli.gemma_checkpoint_name(Path("mmproj-gemma.gguf")))
+
     def test_interrupted_download_resumes_and_verified_snapshot_is_reused(self):
         payload = b"fixture checkpoint"
         file = SimpleNamespace(rfilename="model.safetensors", size=len(payload),

@@ -24,7 +24,7 @@ Run the same command again to resume an interrupted installation. Use `deploy/sa
 
 ## 3. Access and operate
 
-Open the address printed at the end of installation. The application binds to loopback by default. Have your administrator configure a trusted HTTPS reverse proxy and institutional access controls before exposing it. The signup domain checks the address suffix. It does not verify mailbox ownership.
+Open the address printed at the end of installation. The application binds to loopback by default. Have your administrator configure a trusted HTTPS reverse proxy and institutional access controls before exposing it. The signup domain checks the address suffix. Arrange mailbox verification separately if required.
 
 ```bash
 deploy/sahaya status

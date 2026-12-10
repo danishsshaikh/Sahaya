@@ -173,34 +173,39 @@ def hf_python():
         versioned = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
         raise SetupError(f"Python venv support is missing. Ask the administrator to run: sudo apt-get install {versioned}, or make an account-local uv available.")
     system_hf = output("hf", "version")
-    print("System Hugging Face CLI found; Sahaya uses an isolated pinned client." if system_hf else
-          "A compatible deployment-managed Hugging Face client is missing.")
-    if not confirm(f"Install huggingface_hub {HF_VERSION} in .models/tools/hf?"):
+    print("Sahaya needs its own verified model download tool.")
+    if VERBOSE and system_hf:
+        print("The system Hugging Face client will remain available.")
+    if not confirm("Install the model download tool privately?"):
         raise SetupError("Hugging Face installation declined.")
     TOOLS.mkdir(parents=True, exist_ok=True)
     if not uv and not python.exists() and not output(sys.executable, "-m", "venv", "--help"):
         raise SetupError("Python venv is unavailable for this interpreter.")
     if uv:
         uv_env = {**os.environ, "UV_CACHE_DIR": str(TOOLS / "uv-cache")}
-        run(uv, "venv", "--allow-existing", "--python", sys.executable, venv, env=uv_env)
-        run(uv, "pip", "install", "--python", python, *HF_REQUIREMENTS, env=uv_env)
+        logged("Creating a private model download environment", uv, "venv", "--allow-existing",
+               "--python", sys.executable, venv, env=uv_env)
+        logged("Installing the model download tool", uv, "pip", "install", "--python", python,
+               *HF_REQUIREMENTS, env=uv_env)
     else:
         if not output(python, "-m", "pip", "--version"):
             result = run(sys.executable, "-m", "venv", venv, check=False, capture_output=True)
             if result.returncode:
                 versioned = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
                 raise SetupError(f"Python could not create a venv with pip. Ask the administrator to run: sudo apt-get install {versioned}.")
-        run(python, "-m", "pip", "install", "--disable-pip-version-check", *HF_REQUIREMENTS)
+        logged("Installing the model download tool", python, "-m", "pip", "install",
+               "--disable-pip-version-check", *HF_REQUIREMENTS)
     if output(python, "-c", probe) != HF_VERSION or not output(script, "download", "--help"):
         raise SetupError("The installed Hugging Face client failed its version or CLI check.")
     return python
 
 
-def check_engine(engine, runtime=""):
+def check_engine(engine, runtime="", probe=False):
     if engine == "podman":
         if version("podman", "--version") < (4, 4, 0):
             raise SetupError("Rootless Podman 4.4+ is required. Ask the administrator to provision a supported Podman on this distribution.")
-        probe_image = output("podman", "image", "inspect", "--format", "{{.Id}}", "docker.io/library/node:22-alpine")
+        probe_image = (output("podman", "image", "inspect", "--format", "{{.Id}}", "docker.io/library/node:22-alpine")
+                       if probe else "")
         # A runtime can appear in podman info while rejecting the OCI bundle
         # version. Test an already cached image without a network or devices.
         candidates = (runtime,) if runtime else (("", "runc", "crun") if probe_image else ("runc", "", "crun"))
