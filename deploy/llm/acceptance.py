@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from stack import MODEL
+from stack import MODEL, diagnostics
 
 
 class CheckFailure(Exception):
@@ -188,6 +188,8 @@ def main():
     try:
         run_checks(args)
     except HTTPError as error:
+        if diagnostics:
+            diagnostics.failure(error)
         if 300 <= error.code < 400:
             action = "Use the final HTTPS gateway address directly; redirects are rejected."
         elif error.code in (401, 403):
@@ -199,13 +201,21 @@ def main():
         else:
             action = "Check the reported inference phase and the replica logs locally."
         parser.exit(1, f"Acceptance failed [HTTP {error.code}]. {action}\n")
-    except TimeoutError:
+    except TimeoutError as error:
+        if diagnostics:
+            diagnostics.failure(error)
         parser.exit(1, "Acceptance timed out. Check replica load, time to first token and configured concurrency.\n")
-    except URLError:
+    except URLError as error:
+        if diagnostics:
+            diagnostics.failure(error)
         parser.exit(1, "Gateway connection failed. Check the address, TLS trust and private route.\n")
     except CheckFailure as error:
+        if diagnostics:
+            diagnostics.failure(error)
         parser.exit(1, f"Acceptance failed. {error}\n")
-    except (OSError, HTTPException, ValueError, TypeError, KeyError, IndexError, AttributeError):
+    except (OSError, HTTPException, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
+        if diagnostics:
+            diagnostics.failure(error, include_message=False)
         parser.exit(1, "Acceptance failed. The response for the reported phase was incomplete or invalid. Check replica logs locally.\n")
 
 

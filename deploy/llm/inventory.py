@@ -87,8 +87,8 @@ def annotate_nvml(devices):
 def discover(run=subprocess.run):
     try:
         smi = run(["nvidia-smi", "-L"], check=True, text=True, capture_output=True, timeout=15).stdout
-    except (OSError, subprocess.SubprocessError):
-        raise InventoryError("Cannot read NVIDIA inventory. Run nvidia-smi -L as the deployment user and check the driver and device access.") from None
+    except (OSError, subprocess.SubprocessError) as error:
+        raise InventoryError("nvidia-smi -L could not read the NVIDIA inventory. Check the driver and device access as the deployment user.") from error
     try:
         cdi = run(["nvidia-ctk", "cdi", "list"], check=True, text=True, capture_output=True, timeout=15).stdout
     except (OSError, subprocess.SubprocessError):

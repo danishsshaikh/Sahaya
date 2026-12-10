@@ -1,7 +1,6 @@
 """Checks and account-local tooling used by the deployment launcher."""
 from __future__ import annotations
 
-import contextlib
 import importlib.util
 import os
 from pathlib import Path
@@ -15,6 +14,7 @@ import threading
 import time
 import urllib.request
 import hashlib
+import diagnostics
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".models" / "tools"
@@ -33,37 +33,38 @@ def run(*command, check=True, **options):
     # inherited stdin even when their output is captured.
     if "input" not in options:
         options.setdefault("stdin", subprocess.DEVNULL)
-    return subprocess.run(command, cwd=ROOT, check=check, text=True, **options)
+    options.setdefault("cwd", ROOT)
+    options.setdefault("text", True)
+    return diagnostics.run(command, check=check, **options)
 
 
 def logged(label, *command, env=None, secrets=(), model_progress=False):
-    directory = ROOT / ".models/logs"
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    sensitive = re.compile(r"token|secret|authorization|password|api[_-]?key", re.IGNORECASE)
-    environment = os.environ if env is None else env
-    hidden = sorted({value for value in (*secrets, *(val for key, val in environment.items() if sensitive.search(key)))
-                     if value and len(value) >= 6}, key=len, reverse=True)
+    diagnostics.step(label)
+    diagnostics.remember(*secrets)
+    description = diagnostics.command_text(command, env)
+    diagnostics.event(f"Run: {description} (cwd {ROOT})", env=env)
     started = time.monotonic()
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="install-", suffix=".log",
-                                     dir=directory, delete=False) as log:
-        print(f"{label}. Details: {Path(log.name).relative_to(ROOT)}", flush=True)
+    print(f"{label}.", flush=True)
+    try:
         with subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+            logging_errors = []
+
             def record():
                 last_progress = 0.0
                 for line in process.stdout:
-                    for value in hidden:
-                        line = line.replace(value, "[redacted]")
-                    line = re.sub(r"(?i)(bearer\s+)[^\s,]+|https?://[^/\s@]+:[^/\s@]+@",
-                                  "[redacted]", line)
-                    log.write(line)
-                    log.flush()
+                    line = diagnostics.redact(line, env)
+                    if not logging_errors:
+                        try:
+                            diagnostics.event(line, env=env)
+                        except OSError as error:
+                            logging_errors.append(error)
                     transfer = re.search(r"\b\d+(?:\.\d+)?[KMGT]?B/\d+(?:\.\d+)?[KMGT]?B\b", line)
-                    if VERBOSE or line.startswith("Build stage: ") or (
+                    if not VERBOSE and (line.startswith("Build stage: ") or (
                         model_progress and line.startswith(("Downloading ", "Reused ", "Verified "))
-                    ):
+                    )):
                         print(line.rstrip(), flush=True)
-                    elif model_progress and transfer and time.monotonic() - last_progress >= 10:
+                    elif not VERBOSE and model_progress and transfer and time.monotonic() - last_progress >= 10:
                         print(f"  Model transfer: {transfer[0]}", flush=True)
                         last_progress = time.monotonic()
 
@@ -86,8 +87,14 @@ def logged(label, *command, env=None, secrets=(), model_progress=False):
                 raise
             finally:
                 reader.join(timeout=5)
-        if result:
-            raise SetupError(f"{label} failed (exit {result}). Review the local log, fix the reported issue, and rerun.")
+            if logging_errors:
+                raise logging_errors[0]
+    except (OSError, subprocess.SubprocessError) as error:
+        diagnostics.failure(error)
+        raise
+    diagnostics.event(f"Exit {result}: {description}", env=env)
+    if result:
+        raise SetupError(f"{label} failed (exit {result}). Review the diagnostic log for the failing command.")
     print(f"  Done in {round(time.monotonic() - started)}s.", flush=True)
 
 
@@ -101,11 +108,12 @@ def confirm(question):
         print("Please enter yes or no.")
 
 
-def output(*command):
+def output(*command, private_output=False):
     try:
-        result = run(*command, check=False, capture_output=True, timeout=20)
+        result = run(*command, check=False, capture_output=True, timeout=20, private_output=private_output)
         return result.stdout.strip() if result.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as error:
+        diagnostics.failure(error)
         return ""
 
 
@@ -115,6 +123,7 @@ def version(*command):
 
 
 def check_utilities(*names):
+    diagnostics.step("Check host utilities")
     packages = {"ss": "iproute2", "openssl": "openssl", "tar": "tar", "curl": "curl", "git": "git",
                 "bash": "bash", "awk": "mawk", "sed": "sed", "grep": "grep", "xz": "xz-utils"}
     probes = {"awk": ("BEGIN { print 1 }",), "ss": ("-V",), "openssl": ("version",), "sed": ("-n", "1p", __file__)}
@@ -126,6 +135,7 @@ def check_utilities(*names):
 
 
 def node():
+    diagnostics.step("Check Node.js and the environment-file parser")
     managed = TOOLS / "node" / "bin" / "node"
     for candidate in (managed, "node"):
         if version(candidate, "--version") >= (22, 19, 0) and output(candidate, "-p", "typeof require('node:util').parseEnv") == "function":
@@ -162,12 +172,13 @@ def node():
             if managed.parent.parent.exists():
                 raise SetupError("A broken managed Node installation exists. Move .models/tools/node aside and retry.")
             extracted.rename(managed.parent.parent)
-        except (OSError, StopIteration, subprocess.SubprocessError):
-            raise SetupError("Could not install Node.js. Check HTTPS access to nodejs.org and the tooling directory quota.") from None
+        except (OSError, StopIteration, subprocess.SubprocessError) as error:
+            raise SetupError("Could not install Node.js. Check HTTPS access to nodejs.org and the tooling directory quota.") from error
     return managed
 
 
 def hf_python():
+    diagnostics.step("Check the private model download client")
     venv = TOOLS / "hf"
     python = venv / "bin" / "python"
     script = venv / "bin" / "hf"
@@ -208,6 +219,7 @@ def hf_python():
 
 
 def check_engine(engine, runtime="", probe=False):
+    diagnostics.step(f"Check container engine {engine} and its runtime")
     if engine == "podman":
         if version("podman", "--version") < (4, 4, 0):
             raise SetupError("Rootless Podman 4.4+ is required. Ask the administrator to provision a supported Podman on this distribution.")
@@ -235,6 +247,7 @@ def check_engine(engine, runtime="", probe=False):
 def prepare_container_network(engine, runtime=""):
     if engine != "podman":
         return
+    diagnostics.step("Check Podman networking dependencies")
     managed = TOOLS / "nft" / "usr" / "sbin" / "nft"
     if output(managed, "--version"):
         os.environ["PATH"] = str(managed.parent) + os.pathsep + os.environ.get("PATH", "")
@@ -254,10 +267,7 @@ def prepare_container_network(engine, runtime=""):
     destination = managed.parents[2]
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".package-", dir=destination) as tmp:
-        result = subprocess.run(
-            ["apt-get", "download", "nftables"], cwd=tmp, check=False, timeout=120,
-            stdin=subprocess.DEVNULL,
-        )
+        result = run("apt-get", "download", "nftables", cwd=tmp, check=False, timeout=120)
         packages = list(Path(tmp).glob("nftables_*.deb"))
         if result.returncode or len(packages) != 1:
             raise SetupError("Could not download nftables from the host's configured apt repository.")
@@ -270,10 +280,14 @@ def prepare_container_network(engine, runtime=""):
 def host_resources():
     free = shutil.disk_usage(ROOT).free // 2**30
     memory = "unknown"
-    with contextlib.suppress(OSError):
+    try:
         with open("/proc/meminfo") as stream:
-            available = next(line for line in stream if line.startswith("MemAvailable:"))
-        memory = f"{int(available.split()[1]) // 2**20} GiB available"
+            available = next((line for line in stream if line.startswith("MemAvailable:")), None)
+        if available:
+            memory = f"{int(available.split()[1]) // 2**20} GiB available"
+    except OSError as error:
+        diagnostics.failure(error)
+    diagnostics.event(f"Host: CPUs={os.cpu_count()}, RAM={memory}, checkout={ROOT}, free={free} GiB, Python={platform.python_version()}")
     print(f"Host: {os.cpu_count() or 'unknown'} logical CPUs, RAM {memory}, {free} GiB free on the checkout filesystem.")
     if not os.access(ROOT, os.W_OK | os.X_OK):
         raise SetupError("The deployment checkout must be writable by this account.")

@@ -13,7 +13,13 @@ else:
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
+
+diagnostics = None
+if os.environ.get("SAHAYA_DIAGNOSTIC_LOG"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import diagnostics
 
 ROOT = Path(__file__).resolve().parent
 MODEL = "Qwen/Qwen3.8-27B-FP8"
@@ -315,7 +321,10 @@ def main():
         parser.error("--keep-groups is a Podman/crun option")
 
     def run(*command, **kwargs):
-        return subprocess.run([*engine, *command], check=True, text=True, **kwargs)
+        launch = diagnostics.run if diagnostics else subprocess.run
+        if diagnostics:
+            kwargs.setdefault("stdin", subprocess.DEVNULL)
+        return launch([*engine, *command], check=True, text=True, **kwargs)
 
     def names(label, all_containers=True):
         return run("ps", "-aq" if all_containers else "-q", "--filter", f"label={label}", capture_output=True).stdout.split()
@@ -395,9 +404,11 @@ def main():
             if token_file.stat().st_mode & 0o077:
                 raise ValueError("The gateway token file must be private (chmod 600)")
             token = token_file.read_text().strip()
+            if diagnostics:
+                diagnostics.remember(token)
             if not TOKEN.fullmatch(token):
                 raise ValueError("The token file must contain a strong, single-line bearer token")
-        devices = inventory.discover()
+        devices = inventory.discover(run=diagnostics.run) if diagnostics else inventory.discover()
         allocated = [device for replica in replicas for device in replica["devices"]]
         allocated.extend(config.get("reserved_devices", []))
         inventory.validate_allocations(devices, set(allocated), config.get("cdi_devices", {}))
@@ -406,7 +417,8 @@ def main():
             return
 
         for name, internal in [(client_network, False), (backend_network, True)]:
-            inspection = subprocess.run([*engine, "network", "inspect", name], capture_output=True, text=True)
+            launch = diagnostics.run if diagnostics else subprocess.run
+            inspection = launch([*engine, "network", "inspect", name], capture_output=True, text=True)
             if inspection.returncode:
                 run("network", "create", *(["--internal"] if internal else []), name)
             else:
@@ -440,10 +452,15 @@ def main():
             remove(names(gateway_label))
             remove(names(replica_label))
             raise
-    except subprocess.SubprocessError:
+    except subprocess.SubprocessError as error:
+        if diagnostics:
+            diagnostics.failure(error)
         parser.exit(1, "LLM deployment failed during a container or NVIDIA command. Check the selected engine, CDI inventory and container logs locally.\n")
     except (ValueError, KeyError, TypeError, OSError) as error:
-        parser.exit(1, f"LLM deployment failed: {error}\n")
+        if diagnostics:
+            diagnostics.failure(error)
+        detail = diagnostics.redact(error) if diagnostics else str(error)
+        parser.exit(1, f"LLM deployment failed: {detail}\n")
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ class InteractiveSetup(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         for name in (
-            "deploy/sahaya", "deploy/sahaya.py", "deploy/installer.py", "deploy/assets.py",
+            "deploy/sahaya", "deploy/sahaya.py", "deploy/installer.py", "deploy/assets.py", "deploy/diagnostics.py",
             "deploy/llm/stack.py", "deploy/llm/inventory.py", "deploy/llm/replicas.example.json",
             "deploy/production.features.env", "scripts/prepare-deployment-env.mjs",
         ):
@@ -72,15 +72,96 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
                   "\nFIXTURE\n;;\n*) cat <<'FIXTURE'\n" + "\n".join(stats) + "\nFIXTURE\n;;\nesac\n")
         self.fake("nvidia-ctk", "cat <<'FIXTURE'\n" + "\n".join(cdi) + "\nFIXTURE\n")
 
-    def execute(self, answers=(), *flags, succeeds=True, running="", action="setup"):
+    def execute(self, answers=(), *flags, succeeds=True, running="", action="setup", env=None):
         result = subprocess.run(
             [self.root / "deploy/sahaya", action, *flags], input="\n".join(answers) + ("\n" if answers else ""),
             capture_output=True, text=True, cwd=self.bin,
-            env={**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"], "TEST_RUNNING": running},
+            env={**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"], "TEST_RUNNING": running,
+                 **(env or {})},
             timeout=20,
         )
         self.assertEqual(result.returncode == 0, succeeds, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def diagnostic_log(self, output):
+        path = Path(next(line.removeprefix("Diagnostic log: ") for line in output.splitlines()
+                         if line.startswith("Diagnostic log: ")))
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        return path, path.read_text()
+
+    def test_malformed_configuration_reports_step_path_and_traceback(self):
+        self.replicas.write_text('{"OPENAI_API_KEY":"private-fixture-key", "replicas":]}')
+        output = self.execute(action="install", succeeds=False)
+        self.assertIn("[FAILED] Step 2 of 6", output)
+        self.assertIn("replicas.json at line 1, column", output)
+        self.assertEqual(output.count("Diagnostic log: "), 2)
+        path, log = self.diagnostic_log(output)
+        self.assertIn("Command: deploy/sahaya install", log)
+        self.assertIn("Traceback (most recent call last)", log)
+        self.assertIn("JSONDecodeError", log)
+        self.assertNotIn("private-fixture-key", log + output)
+        retrieved = self.execute(action="logs")
+        self.assertIn(str(path), retrieved)
+        self.assertIn(log, retrieved)
+        self.replicas.write_text("[]")
+        self.assertIn("JSON object with a replicas array", self.execute(action="install", succeeds=False))
+
+    def test_permission_failure_and_fallback_location(self):
+        state = self.root / "state"
+        blocked = self.root / ".models/logs"
+        blocked.touch()
+        self.site.write_text("PRIVATE_PASSWORD=fixture")
+        self.site.chmod(0)
+        try:
+            output = self.execute(action="install", succeeds=False, env={"XDG_STATE_HOME": str(state)})
+        finally:
+            self.site.chmod(0o600)
+        path, log = self.diagnostic_log(output)
+        self.assertTrue(path.is_relative_to(state))
+        self.assertIn("Permission denied", output)
+        self.assertIn(str(self.site), output)
+        self.assertIn("PermissionError", log)
+        self.assertNotIn("PRIVATE_PASSWORD", log)
+        self.assertIn(str(path), self.execute(action="logs", env={"XDG_STATE_HOME": str(state)}))
+
+    def test_early_bootstrap_failure_has_a_private_redacted_log(self):
+        for version in ("python3", "python3.10", "python3.11", "python3.12", "python3.13", "python3.14"):
+            self.fake(version, "exit 1\n")
+        self.fake("uname", "printf 'Linux\\n'\n")
+        self.fake("uv", 'printf "Registry password=%s\\n" "$REGISTRY_PASSWORD" >&2; exit 7\n')
+        output = self.execute(("yes",), action="install", succeeds=False,
+                              env={"REGISTRY_PASSWORD": "private-bootstrap-password"})
+        _, log = self.diagnostic_log(output)
+        self.assertIn("Install the private Python interpreter (exit 7)", output)
+        self.assertIn("Python probe exit 1: python3", log)
+        self.assertIn("Exit 7: Install the private Python interpreter", log)
+        self.assertNotIn("private-bootstrap-password", log + output)
+
+    def test_subprocess_error_reports_command_status_and_redacts_output(self):
+        self.fake("podman", '''
+case "$1" in --version) echo 'podman version 6.2.1';; --runtime) shift 2;; esac
+case "$1" in
+  info) echo 'true v2 runc';;
+  ps) printf 'List denied. Authorization: Bearer runtime-key-123\n' >&2; exit 19;;
+esac
+''')
+        output = self.execute((), "--verbose", action="install", succeeds=False)
+        _, log = self.diagnostic_log(output)
+        self.assertIn("List podman containers for deployment sahaya", output)
+        self.assertIn("status 19", output)
+        self.assertIn("Run: podman ps", output)
+        self.assertIn("List denied.", log)
+        self.assertIn("CalledProcessError", log)
+        self.assertNotIn("runtime-key-123", log + output)
+
+    def test_gpu_discovery_logs_the_failed_device_query(self):
+        self.fake("nvidia-smi", "printf 'Could not initialize NVML: Driver Not Loaded\n' >&2; exit 9\n")
+        output = self.execute(action="inspect", succeeds=False)
+        _, log = self.diagnostic_log(output)
+        self.assertIn("Detect available GPU devices", output)
+        self.assertIn("nvidia-smi -L could not read", output)
+        self.assertIn("Driver Not Loaded", log)
+        self.assertIn("Exit 9: nvidia-smi -L", log)
 
     def read_settings(self):
         return dict(line.split("=", 1) for line in self.site.read_text().splitlines() if line and not line.startswith("#"))
@@ -225,6 +306,34 @@ esac
 
 
 class Validation(unittest.TestCase):
+    def test_diagnostic_redaction_handles_headers_flags_and_signed_urls(self):
+        sensitive = ("fixture-api", "fixture-cookie", "second-cookie", "flag-token",
+                     "url-pass", "signing-value", "header-value")
+        payload = (
+            'OPENAI_API_KEY="fixture-api"\n'
+            "Cookie: auth=fixture-cookie; other=second-cookie\n"
+            "--token flag-token\n"
+            "https://operator:url-pass@example.test/download?signature=signing-value\n"
+            "Authorization: Basic header-value\n"
+            "Registry connection failed"
+        )
+        result = cli.diagnostics.redact(payload)
+        for value in sensitive:
+            self.assertNotIn(value, result)
+        self.assertIn("Registry connection failed", result)
+
+    def test_private_subprocess_output_is_available_to_caller_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "example"
+            log.touch(mode=0o600)
+            with patch.dict(os.environ, {"SAHAYA_DIAGNOSTIC_LOG": str(log)}):
+                result = cli.diagnostics.run([sys.executable, "-c", "import sys; print(sys.stdin.read())"],
+                                             input="operator-private-input", text=True,
+                                             capture_output=True, private_output=True)
+            self.assertIn("operator-private-input", result.stdout)
+            self.assertNotIn("operator-private-input", log.read_text())
+            self.assertIn("Subprocess output omitted", log.read_text())
+
     def test_runtime_fallback_tests_a_cached_image_without_a_network(self):
         def output(*command):
             if command[1] == "--version":

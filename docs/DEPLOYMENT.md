@@ -20,7 +20,14 @@ deploy/sahaya install
 
 Choose your AI model, assign the services to your allocated devices or supported CPU modes, and enter the signup email domain. For Gemma, select an existing GGUF checkpoint or the offered download. The installer creates private credentials, selects the model runtime, and checks service readiness.
 
-Run the same command again to resume an interrupted installation. Use `deploy/sahaya install --verbose` for detailed output. The installer prints the path to its private logs.
+Run the same command again to resume an interrupted installation. Every deployment command prints its private diagnostic log path. Logs normally live in `.models/logs`, with per-checkout user-state and temporary-directory fallbacks if needed.
+
+```bash
+deploy/sahaya install --verbose
+deploy/sahaya logs
+```
+
+`logs` prints the latest deployment log for this checkout. Review it before sharing with support.
 
 ## 3. Access and operate
 

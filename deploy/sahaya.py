@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,9 @@ from urllib.parse import urlsplit
 if sys.version_info < (3, 10):
     sys.exit("Sahaya needs Python 3.10+. On Ubuntu 20.04 use an administrator-provided newer interpreter or an account-local uv-managed Python.")
 sys.dont_write_bytecode = True
+import diagnostics
+if __name__ == "__main__":
+    sys.excepthook = diagnostics.unhandled
 from llm import inventory, stack
 import installer
 import assets
@@ -40,14 +44,24 @@ INSTANCE_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 
 def run(*command, check=True, **options):
-    return subprocess.run(command, cwd=ROOT, check=check, text=True, **options)
+    return installer.run(*command, check=check, **options)
 
 
-def device_list(verbose=False):
+def discover_devices():
+    devices = inventory.discover(run=lambda command, **options: installer.run(*command, **options))
+    diagnostics.event(f"Detected GPU inventory: {list(devices.values())}")
+    return devices
+
+
+def device_list(verbose=False, required=False):
+    diagnostics.step("Detect available GPU devices")
     try:
-        devices = inventory.discover()
-    except ValueError as error:
-        print(error)
+        devices = discover_devices()
+    except inventory.InventoryError as error:
+        if required:
+            raise
+        diagnostics.failure(error)
+        print(diagnostics.redact(error))
         return {}
     print("\nAvailable GPU devices")
     print("Select only devices assigned to you. Container access is checked at startup.")
@@ -142,8 +156,8 @@ def gemma_path(path):
                 or int.from_bytes(header[4:8], "little") not in (2, 3)
                 or not int.from_bytes(header[8:16], "little")):
             raise ValueError()
-    except (OSError, ValueError):
-        raise SetupError("The selected file is not a readable Gemma-compatible GGUF checkpoint.") from None
+    except (OSError, ValueError) as error:
+        raise SetupError(f"The selected file {path} is not a readable Gemma-compatible GGUF checkpoint.") from error
     return path
 
 
@@ -389,12 +403,15 @@ def email_domain(previous):
 
 
 def parse_env(source):
-    return json.loads(run(
+    values = json.loads(run(
         installer.node(), "--input-type=module", "-e",
         "import {readFileSync} from 'node:fs'; import {parseEnv} from 'node:util'; "
         "console.log(JSON.stringify(parseEnv(readFileSync(0, 'utf8'))))",
-        input=source, capture_output=True,
+        input=source, capture_output=True, private_output=True,
     ).stdout)
+    diagnostics.remember(*(value for key, value in values.items() if diagnostics.SECRET.search(key)))
+    diagnostics.event(f"Parsed environment with {len(values)} settings.")
+    return values
 
 
 def update_env(source, changes):
@@ -411,17 +428,37 @@ def update_env(source, changes):
     )
 
 
-def read_config_file(path):
-    if path.is_symlink():
-        raise SetupError(f"Use a regular file for {path.relative_to(ROOT)} with the standard setup.")
-    if not path.exists():
+def read_config_file(path, private=True):
+    diagnostics.event(f"Read configuration file {path}")
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return None
-    if not path.is_file() or (path != REPLICAS and path.stat().st_mode & 0o077):
+    if stat.S_ISLNK(mode):
+        raise SetupError(f"Use a regular file for {path.relative_to(ROOT)} with the standard setup.")
+    if not stat.S_ISREG(mode) or (private and path != REPLICAS and mode & 0o077):
         raise SetupError(f"Use a regular file with mode 0600 for {path.relative_to(ROOT)}.")
-    return path.read_bytes().decode()
+    value = path.read_bytes().decode()
+    if path == TOKEN:
+        diagnostics.remember(value.strip())
+    return value
+
+
+def read_replicas(source, path):
+    diagnostics.step(f"Validate replica configuration {path}")
+    if source is None:
+        raise SetupError(f"Replica configuration is missing at {path}. Restore it and retry.")
+    try:
+        config = json.loads(source)
+    except json.JSONDecodeError as error:
+        raise SetupError(f"Invalid JSON in {path} at line {error.lineno}, column {error.colno}: {error.msg}. Restore a valid configuration and retry.") from error
+    if not isinstance(config, dict) or not isinstance(config.get("replicas"), list):
+        raise SetupError(f"{path} must contain a JSON object with a replicas array. Restore a valid configuration and retry.")
+    return config
 
 
 def validate_setup(config, site, devices, token, check_budget=True, running_roles=()):
+    diagnostics.step("Validate configuration and GPU allocations")
     if not DOMAIN.fullmatch(site.get("OPENMAIC_ALLOWED_EMAIL_DOMAIN", "").lower()):
         raise SetupError("The signup domain is invalid. Run setup --reconfigure.")
     if len(site.get("OPENMAIC_SESSION_SIGNING_SECRET", "")) < 32:
@@ -528,6 +565,7 @@ def publish_config(directory, outputs):
     applied = []
     try:
         for path, staged, backup in changes:
+            diagnostics.event(f"Publish configuration file {path}")
             applied.append((path, staged, backup))
             os.replace(staged, path)
     except (OSError, KeyboardInterrupt):
@@ -546,6 +584,7 @@ def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=N
     installer.check_utilities("git", "curl", "bash", "grep", "sed", "awk", "tar")
     installer.host_resources()
     installer.node()
+    diagnostics.step(f"Open configuration lock {ROOT / '.env.setup.lock'}")
     with (ROOT / ".env.setup.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -555,6 +594,7 @@ def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=N
 
 
 def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile, verbose=False, guide=False):
+    diagnostics.step("Read existing deployment configuration")
     site_text = read_config_file(SITE)
     env_text = read_config_file(ENV)
     replica_text = read_config_file(REPLICAS)
@@ -585,7 +625,10 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     if guide:
         print("[OK] Container runtime and networking checks passed.")
         print("\nStep 2 of 6: Configure Sahaya")
-    config = json.loads(replica_text if replica_text is not None else (stack.ROOT / "replicas.example.json").read_text())
+    diagnostics.step("Step 2 of 6: Configure Sahaya" if guide else "Configure Sahaya", phase=guide)
+    template_path = stack.ROOT / "replicas.example.json"
+    config = read_replicas(replica_text, REPLICAS) if replica_text is not None else read_replicas(
+        read_config_file(template_path, private=False), template_path)
     existing_profile = config.get("profile", "production")
     if profile and profile != existing_profile:
         if replica_text is not None and not reconfigure:
@@ -594,7 +637,7 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
             config.update(profile=profile, image=stack.STAGING_IMAGE, pipeline_parallel=1,
                           tensor_parallel=1, max_context=8192, max_concurrent=2, gpu_memory_utilization=0.80)
         else:
-            template = json.loads((stack.ROOT / "replicas.example.json").read_text())
+            template = read_replicas(read_config_file(template_path, private=False), template_path)
             for key in ("image", "pipeline_parallel", "tensor_parallel", "max_context", "max_concurrent", "gpu_memory_utilization"):
                 config[key] = template[key]
             config["profile"] = "production"
@@ -603,19 +646,35 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     if config.get("token_file") != "./gateway-token":
         raise SetupError("The existing token path uses manual configuration. See the administrator guide.")
     configure = reconfigure or replica_text is None or site_text is None
+    diagnostics.step(f"List {engine} containers for deployment {instance}")
     names = active_names(engine)
     previous_engine = site.get("SAHAYA_DEPLOY_ENGINE")
     if previous_engine and previous_engine != engine and (configure or rotate):
         names |= active_names(previous_engine)
     running = any(owns_name(name, instance) for name in names)
     if site_text is None:
+        diagnostics.step(f"Check for container, network and data directory conflicts for {instance}")
         occupied = active_names(engine, include_stopped=True)
         proposed = f"sahaya-{re.sub(r'[^a-z0-9-]', '-', ROOT.name.lower())[:24].strip('-') or 'app'}"
         def in_use(name):
-            data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / name
+            # Resolving a home directory is unnecessary for Docker, and must
+            # not fail when the operator already supplied XDG_DATA_HOME.
+            if engine == "podman":
+                data_home = os.environ.get("XDG_DATA_HOME")
+                try:
+                    data = (Path(data_home) if data_home else Path.home() / ".local/share") / name
+                except RuntimeError as error:
+                    raise SetupError("Cannot determine the deployment account's home directory. Set XDG_DATA_HOME to a writable data directory and retry.") from error
+                diagnostics.event(f"Check data directory {data}")
+                try:
+                    data.stat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    return True
             networks = ([f"{name}-{suffix}" for suffix in ("app", "inference", "render", "llm")] if engine == "podman"
                         else [f"{name}_{suffix}" for suffix in ("default", "inference", "render")])
-            return (any(owns_name(existing, name) for existing in occupied) or (engine == "podman" and data.exists())
+            return (any(owns_name(existing, name) for existing in occupied)
                     or any(installer.output(engine, "network", "inspect", "--format", "{{.Name}}", network)
                            for network in networks))
         while in_use(instance):
@@ -627,7 +686,8 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
         running = False
     if running and (configure or rotate):
         raise SetupError("This deployment has running services. Stop them before setup changes configuration.")
-    devices = device_list(verbose) if configure or verbose else (inventory.discover() if
+    diagnostics.step("Detect available GPU devices")
+    devices = device_list(verbose) if configure or verbose else (discover_devices() if
               (config.get("managed_llm", True) or config.get("gemma_device") or config.get("reserved_devices")) else {})
     edits = {}
     if configure:
@@ -657,15 +717,18 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
         or edits["OPENAI_BASE_URL"] != site.get("OPENAI_BASE_URL")
     )):
         api_key = getpass("OpenAI-compatible endpoint bearer token: ").strip()
+        diagnostics.remember(api_key)
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", api_key):
             raise SetupError("Enter the endpoint's single-line bearer token.")
         edits["OPENAI_API_KEY"] = api_key
     if rotate or "OPENMAIC_SESSION_SIGNING_SECRET" not in site:
         edits["OPENMAIC_SESSION_SIGNING_SECRET"] = secrets.token_hex(32)
+    diagnostics.remember(*(value for key, value in edits.items() if diagnostics.SECRET.search(key)))
     updated = update_env(site_text or "", edits)
     validate_setup(config, parse_env(updated), devices, token, check_budget=not running)
     if (configure or rotate) and not confirm("Save this deployment configuration?"):
         raise SetupError("Setup cancelled.")
+    diagnostics.step(f"Generate and save deployment configuration in {ROOT}")
     with tempfile.TemporaryDirectory(prefix=".env.setup-", dir=ROOT) as scratch:
         directory = Path(scratch)
         draft_site = directory / "site"
@@ -689,11 +752,14 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
 
 
 def load_deployment(args, prepare=False):
-    if not ENV.is_file() or not REPLICAS.is_file():
+    diagnostics.step("Load the generated deployment configuration")
+    env_text, replica_text = read_config_file(ENV), read_config_file(REPLICAS)
+    if env_text is None or replica_text is None:
         if not prepare or not confirm("Deployment configuration is missing. Run setup now?"):
             raise SetupError("Run deploy/sahaya setup before operating this deployment.")
         setup(False, False, args.engine or "podman", args.instance, args.oci_runtime, args.keep_groups, args.profile)
-    return parse_env(read_config_file(ENV)), json.loads(read_config_file(REPLICAS))
+        env_text, replica_text = read_config_file(ENV), read_config_file(REPLICAS)
+    return parse_env(env_text), read_replicas(replica_text, REPLICAS)
 
 
 def download(site, config):
@@ -754,7 +820,7 @@ def images_ready(site, config, engine, instance, app):
     if config.get("managed_llm", True):
         images.extend([config["image"], stack.HAPROXY])
     return bool(images) and all(
-        run(engine, "image", "inspect", image, check=False, capture_output=True).returncode == 0
+        run(engine, "image", "inspect", "--format", "{{.Id}}", image, check=False, capture_output=True).returncode == 0
         for image in images
     )
 
@@ -781,7 +847,7 @@ def readiness(site, config, engine, wait=False):
     while True:
         states = {}
         for role, name in selected.items():
-            state = installer.output(engine, "inspect", "--format", "{{json .State}}", name)
+            state = installer.output(engine, "inspect", "--format", "{{json .State}}", name, private_output=True)
             info = json.loads(state) if state else {}
             status = info.get("Status")
             health = (info.get("Health") or {}).get("Status")
@@ -820,6 +886,7 @@ def app_start_id(site, config, engine):
 
 
 def operate(action, engine, site, config):
+    diagnostics.step(f"{action.capitalize()} deployment services with {engine}")
     instance, app, llm = commands(site, engine)
     local_llm = config.get("managed_llm", True)
     secrets_to_hide = [value for name, value in site.items() if re.search(r"KEY|SECRET|TOKEN|PASSWORD", name)]
@@ -836,7 +903,7 @@ def operate(action, engine, site, config):
             print("Sahaya containers are already running.")
             readiness(site, config, engine, wait=True)
             return 0
-        devices = inventory.discover() if (local_llm or config.get("gemma_device") or config.get("reserved_devices")) else {}
+        devices = discover_devices() if (local_llm or config.get("gemma_device") or config.get("reserved_devices")) else {}
         expected = {f"{instance}-llm-gateway", *(f"{instance}-vllm-{index}" for index in range(1, len(config["replicas"]) + 1))}
         running_roles = {role for role, name in services(site, config, engine).items() if name in names}
         if local_llm and not expected <= names:
@@ -901,7 +968,7 @@ def operate(action, engine, site, config):
         for key in ("MING3_TTS_BASE_URL", "QWEN3_TTS_BASE_URL"):
             url = site.get(key)
             if url:
-                health = json.loads(run(*curl, url.rstrip("/") + "/health", capture_output=True).stdout)
+                health = json.loads(run(*curl, url.rstrip("/") + "/health", capture_output=True, private_output=True).stdout)
                 if not health.get("ok") or not health.get("modelLoaded"):
                     raise SetupError(f"Remote endpoint configured by {key} is not ready.")
         if site.get("SAHAYA_WITH_ENHANCEMENT") == "true":
@@ -927,8 +994,40 @@ def ensure_assets(site, config):
         download(site, config)
 
 
+def report_failure(error, reason=None, code=1):
+    try:
+        diagnostics.failure(error)
+    except OSError as logging_error:
+        print(f"Cannot write to the diagnostic log: {logging_error.strerror or type(logging_error).__name__}.",
+              file=sys.stderr)
+    if reason is None:
+        if isinstance(error, OSError):
+            location = f" at {error.filename}" if error.filename else ""
+            reason = f"{error.strerror or error}{location}. Check that path and the deployment account's access."
+            if error.errno == 28:
+                reason = f"Storage is full{location}. Free space or check the deployment quota and retry."
+        elif isinstance(error, subprocess.CalledProcessError):
+            command = error.cmd if isinstance(error.cmd, str) else diagnostics.command_text(error.cmd)
+            reason = f"Command exited with status {error.returncode}: {command}. Review its stderr in the diagnostic log."
+        else:
+            reason = f"{type(error).__name__}: {error}"
+    heading = diagnostics.stage or diagnostics.operation or "Deployment"
+    print(f"\n[FAILED] {heading}\nOperation: {diagnostics.operation or heading}\nReason: {diagnostics.redact(reason)}",
+          file=sys.stderr)
+    path = os.environ.get("SAHAYA_DIAGNOSTIC_LOG")
+    if path:
+        print(f"Diagnostic log: {path}\nView details: deploy/sahaya logs", file=sys.stderr)
+    return code
+
+
+class DeploymentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(report_failure(SetupError(message), message, 2))
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="deploy/sahaya", description=__doc__)
+    parser = DeploymentParser(prog="deploy/sahaya", description=__doc__)
     parser.add_argument("action", choices=["inspect", "install", "setup", "download", "build", "start", "status", "verify", "restart", "stop"])
     parser.add_argument("--verbose", action="store_true", help="Show detailed hardware and installer diagnostics")
     parser.add_argument("--engine", choices=["podman", "docker"], help="Container engine, normally selected during setup")
@@ -940,6 +1039,10 @@ def main():
     parser.add_argument("--rotate-credentials", action="store_true", help="Replace gateway and session credentials")
     args = parser.parse_args()
     installer.VERBOSE = args.verbose
+    diagnostics.verbose = args.verbose
+    diagnostics.step(f"{args.action.capitalize()} Sahaya", phase=True)
+    diagnostics.event(f"Selected options: engine={args.engine or 'configured'}, profile={args.profile or 'configured'}, "
+                      f"reconfigure={args.reconfigure}, rotate_credentials={args.rotate_credentials}")
     if args.action not in ("inspect", "setup", "install") and any((
         args.instance, args.oci_runtime, args.keep_groups, args.reconfigure, args.rotate_credentials, args.profile,
     )):
@@ -948,13 +1051,14 @@ def main():
         if args.action == "inspect":
             installer.host_resources()
             installer.host_tools(args.engine or "podman", args.oci_runtime)
-            device_list(True)
+            device_list(True, required=True)
             return 0
         if args.action in ("setup", "install"):
             os.umask(0o077)
             if args.action == "install":
                 print("\n========================================\n            SAHAYA INSTALLER\n========================================")
                 print("\nStep 1 of 6: Check the server")
+                diagnostics.step("Step 1 of 6: Check the server", phase=True)
             existing = parse_env(read_config_file(SITE)) if SITE.is_file() else {}
             engine = args.engine or existing.get("SAHAYA_DEPLOY_ENGINE", "podman")
             setup(args.reconfigure, args.rotate_credentials, engine, args.instance, args.oci_runtime,
@@ -975,15 +1079,18 @@ def main():
             installer.prepare_container_network(engine, site.get("SAHAYA_PODMAN_RUNTIME", ""))
         if args.action in ("install", "build", "start", "restart"):
             if config.get("managed_llm", True) or config.get("gemma_device") or config.get("reserved_devices"):
-                devices = inventory.discover()
+                diagnostics.step("Detect assigned GPU devices")
+                devices = discover_devices()
                 validate_setup(config, site, devices, site.get("OPENAI_API_KEY"), check_budget=False)
             if args.action == "install":
                 print("\nStep 3 of 6: Prepare models")
+                diagnostics.step("Step 3 of 6: Prepare models", phase=True)
             if not assets.pending(site, config):
                 print("Reusing verified model files.")
             ensure_assets(site, config)
         if args.action == "install":
             print("\nStep 4 of 6: Prepare container images")
+            diagnostics.step("Step 4 of 6: Prepare container images", phase=True)
         if args.action in ("install", "start", "restart"):
             if not images_ready(site, config, engine, instance, app):
                 if not confirm("Required images are missing. Build the selected images now?"):
@@ -993,11 +1100,13 @@ def main():
                 print("Reusing existing container images.")
         if args.action == "install":
             print("\nStep 5 of 6: Start Sahaya")
+            diagnostics.step("Step 5 of 6: Start Sahaya", phase=True)
             if not confirm("Start the selected services and any configured GPU workloads now?"):
                 print("Installation paused. Resume with deploy/sahaya install or start when approved.")
                 return 0
             operate("start", engine, site, config)
             print("\nStep 6 of 6: Verify the deployment")
+            diagnostics.step("Step 6 of 6: Verify the deployment", phase=True)
             operate("verify", engine, site, config)
             print(f"\nInstallation completed successfully. Application: http://localhost:{site.get('SAHAYA_HTTP_PORT', '3000')}")
             print("Check services: deploy/sahaya status\nStop services:  deploy/sahaya stop")
@@ -1006,19 +1115,18 @@ def main():
             if operate("stop", engine, site, config):
                 raise SetupError("Could not stop the deployment. Run deploy/sahaya status before restarting.")
             return operate("start", engine, site, config)
-        return operate(args.action, engine, site, config)
-    except EOFError:
-        parser.exit(1, "\nInput ended before a choice was made. Rerun to continue.\n")
-    except KeyboardInterrupt:
-        parser.exit(130, "\nInterrupted. Rerun to resume.\n")
+        result = operate(args.action, engine, site, config)
+        if result:
+            return report_failure(SetupError(f"{args.action.capitalize()} exited with status {result}. Review the diagnostic log."), code=result)
+        return result
+    except EOFError as error:
+        return report_failure(error, "Input ended before a choice was made. Rerun to continue.")
+    except KeyboardInterrupt as error:
+        return report_failure(error, "Interrupted. Rerun to resume.", 130)
     except (SetupError, inventory.InventoryError) as error:
-        parser.exit(1, f"{error}\n")
-    except FileNotFoundError as error:
-        parser.exit(1, f"Required file or command unavailable: {error.filename}\n")
-    except subprocess.CalledProcessError as error:
-        parser.exit(1, f"{args.action.capitalize()} failed ({Path(error.cmd[0]).name}, exit {error.returncode}). Review the output above.\n")
-    except (OSError, KeyError, TypeError, ValueError):
-        parser.exit(1, f"{args.action.capitalize()} failed. Check the local configuration and file permissions.\n")
+        return report_failure(error, str(error))
+    except Exception as error:
+        return report_failure(error)
     return 0
 
 

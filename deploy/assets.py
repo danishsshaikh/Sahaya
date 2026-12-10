@@ -13,6 +13,7 @@ import sys
 
 from installer import ROOT, SetupError, run
 from llm import stack
+import diagnostics
 
 GEMMA_MODEL = "gemma-4-12b-it"
 GEMMA_FILE = "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf"
@@ -101,7 +102,10 @@ def verify_manifest(model, cache=None):
             if not file.is_file() or [stats.st_size, stats.st_mtime_ns] != fingerprint:
                 return None
         return entries
-    except (OSError, ValueError, TypeError, AttributeError):
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        diagnostics.failure(error)
         return None
 
 
@@ -252,6 +256,7 @@ def provision(names):
     cache = os.environ.get("SAHAYA_REUSE_CACHE")
     for name in names:
         model = MODELS[name]
+        diagnostics.step(f"Verify or download {model.repo} at {model.revision}")
         try:
             reuse(model, Path(cache) if cache else None)
             try:
@@ -262,18 +267,20 @@ def provision(names):
                 ):
                     raise
                 token = getpass(f"Approved Hugging Face read token for {model.repo}: ").strip()
+                diagnostics.remember(token)
                 if not token:
                     raise SetupError("Hugging Face authentication was declined.") from None
                 fetch_checkpoint(model, token)
-        except RevisionNotFoundError:
-            raise SetupError(f"Pinned revision unavailable for {model.repo}. Check the approved repository and revision.") from None
+        except RevisionNotFoundError as error:
+            raise SetupError(f"Pinned revision unavailable for {model.repo}. Check the approved repository and revision.") from error
         except HfHubHTTPError as error:
             code = error.response.status_code if error.response is not None else "unknown"
-            raise SetupError(f"Hugging Face returned HTTP {code} for {model.repo}. Check repository access and any license approval, then retry.") from None
+            raise SetupError(f"Hugging Face returned HTTP {code} for {model.repo}. Check repository access and any license approval, then retry.") from error
         except httpx.TransportError:
-            raise SetupError(f"Network failure downloading {model.repo}. Check trusted registry connectivity and rerun to resume.") from None
+            raise SetupError(f"Network failure downloading {model.repo}. Check trusted registry connectivity and rerun to resume.") from error
         except OSError as error:
-            raise SetupError(f"Could not write {model.repo} checkpoint data (OS error {error.errno}). Check free disk, quota and permissions; then rerun.") from None
+            raise SetupError(f"Could not access checkpoint data for {model.repo}: {error.strerror or error} ({error.filename or model.location}). Check free disk, quota and permissions; then rerun.") from error
+        diagnostics.step(f"Verify the source checkout and model permissions for {model.target}")
         fetch_source(model)
         if name == "enhance":
             make_checkpoint_readable(model.location / "enhancer_stage2")
@@ -283,7 +290,8 @@ if __name__ == "__main__":
     try:
         provision(sys.argv[1:])
     except (SetupError, KeyboardInterrupt) as error:
-        sys.exit(str(error) or "Download interrupted. Rerun to resume.")
+        diagnostics.failure(error)
+        sys.exit(diagnostics.redact(error) or "Download interrupted. Rerun to resume.")
     except Exception as error:
-        # Do not emit third-party exceptions or tracebacks that may contain auth data.
+        diagnostics.failure(error, include_message=False)
         sys.exit(f"Model provisioning failed ({type(error).__name__}). Check registry access, disk space, and the pinned checkpoint, then retry.")

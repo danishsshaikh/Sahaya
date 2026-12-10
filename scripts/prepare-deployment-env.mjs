@@ -71,6 +71,6 @@ try {
   }
   console.log('Prepared the private environment for the production feature profile.');
 } catch (error) {
-  console.error(error.code ? 'Could not read or write the deployment environment.' : error.message);
+  console.error(error.stack || String(error));
   process.exit(1);
 }

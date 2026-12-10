@@ -71,11 +71,34 @@ valid_podman_memory() {
 }
 
 podman_with_runtime() {
-  if [[ -n "$PODMAN_OCI_RUNTIME" ]]; then
-    podman --runtime "$PODMAN_OCI_RUNTIME" "$@"
-  else
-    podman "$@"
+  local invocation=(podman)
+  if [[ -n "$PODMAN_OCI_RUNTIME" ]]; then invocation+=(--runtime "$PODMAN_OCI_RUNTIME"); fi
+  if [[ -n ${SAHAYA_DIAGNOSTIC_LOG:-} ]]; then
+    local arg value hide=false result=0
+    local safe=("${invocation[@]}")
+    for arg in "$@"; do
+      if [[ "$hide" == true ]]; then
+        safe+=("${arg%%=*}")
+        hide=false
+        continue
+      fi
+      case "$arg" in
+        --env|-e|--build-arg) safe+=("$arg"); hide=true ;;
+        --env=*|--build-arg=*)
+          value=${arg#*=}
+          safe+=("${arg%%=*}" "${value%%=*}")
+          ;;
+        *) safe+=("$arg") ;;
+      esac
+    done
+    printf 'Podman command:' >&2
+    printf ' %q' "${safe[@]}" >&2
+    printf '\n' >&2
+    "${invocation[@]}" "$@" || result=$?
+    printf 'Podman %s exited with status %s\n' "$1" "$result" >&2
+    return "$result"
   fi
+  "${invocation[@]}" "$@"
 }
 
 container_endpoint_defaults() {
