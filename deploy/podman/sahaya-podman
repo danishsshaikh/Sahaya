@@ -343,7 +343,9 @@ run_app() {
     local model device
     model=$(resolve_path "$(env_value SAHAYA_ENHANCE_MODEL_DIR "$ROOT_DIR/.models/resemble-enhance/enhancer_stage2")")
     device=$(env_value PODMAN_ENHANCE_GPU_DEVICE)
-    if [[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) == cuda* ]]; then
+    if [[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) == cpu ]]; then
+      args+=(--env "OMP_NUM_THREADS=$(env_value OMP_NUM_THREADS "$(env_value SAHAYA_VOICE_CPU_THREADS 6)")")
+    elif [[ $(env_value RESEMBLE_ENHANCE_DEVICE cuda) == cuda* ]]; then
       args+=(--device "$device")
       if [[ $(env_value PODMAN_KEEP_GROUPS false) == true ]]; then args+=(--group-add keep-groups); fi
     fi

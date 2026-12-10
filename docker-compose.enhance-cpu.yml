@@ -1,6 +1,8 @@
 # Apply after docker-compose.enhance.yml for CPU enhancement.
 services:
   openmaic:
+    environment:
+      OMP_NUM_THREADS: ${OMP_NUM_THREADS:-${SAHAYA_VOICE_CPU_THREADS:-6}}
     deploy:
       resources:
         reservations:

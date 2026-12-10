@@ -541,7 +541,7 @@ def publish_config(directory, outputs):
         raise
 
 
-def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=None, verbose=False):
+def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=None, verbose=False, guide=False):
     os.umask(0o077)
     installer.check_utilities("git", "curl", "bash", "grep", "sed", "awk", "tar")
     installer.host_resources()
@@ -551,10 +551,10 @@ def setup(reconfigure, rotate, engine, instance, runtime, keep_groups, profile=N
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SetupError("Setup is already running in this checkout.") from None
-        setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile, verbose)
+        setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile, verbose, guide)
 
 
-def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile, verbose=False):
+def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, profile, verbose=False, guide=False):
     site_text = read_config_file(SITE)
     env_text = read_config_file(ENV)
     replica_text = read_config_file(REPLICAS)
@@ -577,11 +577,14 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     keep_groups = keep_groups or site.get("PODMAN_KEEP_GROUPS") == "true"
     if engine == "docker" and (runtime or keep_groups):
         raise SetupError("Custom Podman runtime/group options require --engine podman.")
-    engine_runtime = installer.check_engine(engine, runtime, probe=True)
+    engine_runtime = installer.check_engine(engine, runtime or ("crun" if keep_groups else ""), probe=True)
     runtime = runtime or engine_runtime
     installer.prepare_container_network(engine, runtime)
     if keep_groups and engine_runtime != "crun":
         raise SetupError("Supplementary groups require crun. Select a compatible runtime or ask the administrator for direct device access.")
+    if guide:
+        print("[OK] Container runtime and networking checks passed.")
+        print("\nStep 2 of 6: Configure Sahaya")
     config = json.loads(replica_text if replica_text is not None else (stack.ROOT / "replicas.example.json").read_text())
     existing_profile = config.get("profile", "production")
     if profile and profile != existing_profile:
@@ -800,10 +803,19 @@ def readiness(site, config, engine, wait=False):
                     print(f"  {role:17} {state}", flush=True)
             previous = states
         if not wait or all(state == "Ready" for state in states.values()):
-            return
+            return states
         if time.monotonic() >= deadline:
             raise SetupError("Some services did not become ready. Run deploy/sahaya status --verbose and see the installation log.")
         time.sleep(5)
+
+
+def enhancement_readiness_path():
+    return ROOT / ".models/.enhancement-ready"
+
+
+def app_start_id(site, config, engine):
+    return installer.output(engine, "inspect", "--format", "{{.Id}} {{.State.StartedAt}}",
+                            services(site, config, engine)["Application"])
 
 
 def operate(action, engine, site, config):
@@ -820,7 +832,8 @@ def operate(action, engine, site, config):
         names = active_names(engine)
         service_names = set(services(site, config, engine).values())
         if service_names <= names:
-            print("Sahaya is already running. Use status or verify.")
+            print("Sahaya containers are already running.")
+            readiness(site, config, engine, wait=True)
             return 0
         devices = inventory.discover() if (local_llm or config.get("gemma_device") or config.get("reserved_devices")) else {}
         expected = {f"{instance}-llm-gateway", *(f"{instance}-vllm-{index}" for index in range(1, len(config["replicas"]) + 1))}
@@ -844,11 +857,16 @@ def operate(action, engine, site, config):
         readiness(site, config, engine, wait=True)
     elif action == "status":
         print("Sahaya deployment status")
-        readiness(site, config, engine)
+        states = readiness(site, config, engine)
         if config.get("llm_backend") == "external" or (not local_llm and config.get("llm_backend") != "gemma"):
             print("  AI model          External (use verify to test)")
         if site.get("SAHAYA_WITH_ENHANCEMENT") == "true":
-            print("  Voice enhancement Use verify to check")
+            checked = enhancement_readiness_path()
+            state = states["Application"]
+            if state == "Ready":
+                epoch = app_start_id(site, config, engine)
+                state = "Ready" if epoch and checked.is_file() and checked.read_text() == epoch else "Use verify to check"
+            print(f"  Voice enhancement {state}")
         if not installer.VERBOSE:
             return 0
     if action in ("status", "stop"):
@@ -886,8 +904,15 @@ def operate(action, engine, site, config):
                 if not health.get("ok") or not health.get("modelLoaded"):
                     raise SetupError(f"Remote endpoint configured by {key} is not ready.")
         if site.get("SAHAYA_WITH_ENHANCEMENT") == "true":
+            epoch = app_start_id(site, config, engine)
             run(*worker, "/opt/conda/bin/python", "services/resemble-enhance/worker.py",
                 "--device", site.get("RESEMBLE_ENHANCE_DEVICE", "cuda"), "--health")
+            if epoch:
+                checked = enhancement_readiness_path()
+                checked.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with tempfile.NamedTemporaryFile(mode="w", dir=checked.parent, delete=False) as scratch:
+                    scratch.write(epoch)
+                os.replace(scratch.name, checked)
             print("  Voice enhancement Ready")
         run(*acceptance, env={**os.environ, "SAHAYA_ACCEPTANCE_TOKEN": site.get("OPENAI_API_KEY", "")})
         print("Inference verification passed.")
@@ -931,10 +956,8 @@ def main():
                 print("\nStep 1 of 6: Check the server")
             existing = parse_env(read_config_file(SITE)) if SITE.is_file() else {}
             engine = args.engine or existing.get("SAHAYA_DEPLOY_ENGINE", "podman")
-            if args.action == "install":
-                print("Step 2 of 6: Configure Sahaya")
             setup(args.reconfigure, args.rotate_credentials, engine, args.instance, args.oci_runtime,
-                  args.keep_groups, args.profile, args.verbose)
+                  args.keep_groups, args.profile, args.verbose, guide=args.action == "install")
             if args.action == "setup":
                 site, config = load_deployment(args)
                 if assets.pending(site, config):
@@ -973,7 +996,6 @@ def main():
                 print("Installation paused. Resume with deploy/sahaya install or start when approved.")
                 return 0
             operate("start", engine, site, config)
-            readiness(site, config, engine, wait=True)
             print("\nStep 6 of 6: Verify the deployment")
             operate("verify", engine, site, config)
             print(f"\nInstallation completed successfully. Application: http://localhost:{site.get('SAHAYA_HTTP_PORT', '3000')}")
