@@ -170,14 +170,13 @@ esac
         return {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in
                 (self.replicas, self.token, self.site, self.environment)}
 
-    def test_mig_index_aliases_and_overlap_under_seven_host_devices(self):
+    def test_allocates_four_mig_ranks_without_interactive_gpu_selection(self):
         self.set_inventory()
-        # GPUs and their children appear together. Reject an alias of an already
-        # selected rank as well as its parent before choosing distinct MIG ranks.
-        prompts = ["all", "l", "1", "4", "2", "2", "1", "3", "5", "6", "s", "s", "s", "", "Example.EDU", "y"]
+        prompts = ["l", "1", "4", "s", "s", "s", "", "Example.EDU", "y"]
         output = self.execute(prompts, "--instance", "sahaya-stage", "--oci-runtime", "runc")
-        self.assertIn("already assigned", output)
-        self.assertIn("1g.18gb", output)
+        self.assertNotIn("Available GPU devices", output)
+        self.assertNotIn("GPU resource pool", output)
+        self.assertNotIn("device number", output)
         config = json.loads(self.replicas.read_text())
         self.assertEqual(config["replicas"][0]["devices"], [device(n) for n in range(1, 5)])
         self.assertEqual(config["cdi_devices"][device(4)], "nvidia.com/gpu=1:1")
@@ -227,7 +226,7 @@ esac
         self.assertNotIn("installation declined", eof)
         fixture = self.root / "test-gemma.gguf"
         fixture.write_bytes(b"GGUF" + (3).to_bytes(4, "little") + (1).to_bytes(8, "little") + bytes(8))
-        choices = ("maybe", " Y ", "all", "2", "2", str(fixture), "c", "", "g", "", "2", "YeS", "c", "",
+        choices = ("maybe", " Y ", "2", "2", str(fixture), "c", "", "g", "", "2", "YeS", "c", "",
                    "Y", "", "", "example.edu", "YES")
         output = self.execute(choices)
         self.assertIn("Please enter yes or no", output)
@@ -250,7 +249,7 @@ esac
 
     def test_two_whole_gpu_config_shares_explicitly_and_uses_cpu_enhancer(self):
         self.set_inventory(mig=False, aliases=False)
-        args = ["all", "l", "1", "1", "1", "g", "", "1", "g", "", "2", "c", ""]
+        args = ["l", "1", "1", "g", "", "1", "g", "", "2", "c", ""]
         output = self.execute(args + ["y", "4096", "", "example.edu", "y"])
         self.assertIn("Estimated peak Ming VRAM", output)
         self.assertIn("Estimated shared peak", output)
@@ -261,8 +260,9 @@ esac
 
     def test_t4_staging_uses_one_gpu_and_separate_loopback_ports(self):
         self.set_inventory(mig=False, capability="7.5")
-        answers = ["all", "", "", "2", "s", "s", "s", "13001", "example.edu", "y"]
-        self.execute(answers, "--instance", "sahaya-tyrone-stage", "--profile", "tyrone-t4")
+        answers = ["", "", "s", "s", "s", "13001", "example.edu", "y"]
+        self.execute(answers, "--instance", "sahaya-tyrone-stage", "--profile", "tyrone-t4",
+                     env={"NVIDIA_VISIBLE_DEVICES": "1"})
         site = self.read_settings()
         self.assertEqual(site["OPENAI_BASE_URL"], "http://sahaya-tyrone-stage-llm-gateway:18000/v1")
         self.assertEqual(site["OPENAI_MODELS"], cli.stack.STAGING_MODEL)
@@ -273,17 +273,17 @@ esac
 
     def test_sharing_over_budget_and_cancellation_leave_configuration_absent(self):
         self.set_inventory(mig=False)
-        args = ["all", "l", "1", "1", "1", "g", "", "1", "s", "s"]
+        args = ["l", "1", "1", "g", "", "1", "s", "s"]
         output = self.execute(args + ["y", "8192", "", "example.edu"], succeeds=False)
         self.assertIn("exceeding", output)
         self.assertFalse(self.site.exists())
         self.assertFalse(self.token.exists())
 
-    def test_missing_cdi_lists_host_devices_but_prevents_local_allocation(self):
+    def test_missing_cdi_prevents_local_allocation(self):
         self.set_inventory(mig=False)
         self.fake("nvidia-ctk", "exit 1\n")
         output = self.execute(["l"], succeeds=False)
-        self.assertIn("not selectable", output)
+        self.assertNotIn("Available GPU devices", output)
         self.assertIn("No selectable GPU", output)
         self.assertFalse(self.site.exists())
 
@@ -299,19 +299,20 @@ esac
     def test_busy_app_port_prompts_for_an_unused_port(self):
         self.set_inventory(mig=False, capability="7.5")
         self.fake("ss", "echo 'LISTEN 0 5 127.0.0.1:13000 0.0.0.0:*'\n")
-        answers = ["all", "", "", "2", "s", "s", "s", "", "13009", "example.edu", "y"]
+        answers = ["", "", "s", "s", "s", "", "13009", "example.edu", "y"]
         output = self.execute(answers, "--profile", "tyrone-t4", "--instance", "fixture-stage")
         self.assertIn("Port already in use: 13000", output)
         self.assertEqual(self.read_settings()["SAHAYA_HTTP_PORT"], "13009")
 
-    def test_pool_and_multiple_instances_generate_consistent_settings(self):
+    def test_multiple_llm_instances_respect_authorized_devices(self):
         self.set_inventory()
-        answers = ["2-3,5,6", "l", "2", "1", "4", "2", "3", "c", "2", "g", "2", "5", "6",
+        answers = ["l", "2", "1", "c", "2", "g", "2", "4", "5", "6",
                    "c", "2", "", "example.edu", "y"]
-        output = self.execute(answers, "--max-model-len", "auto")
+        visible = ",".join(device(n) for n in range(1, 5))
+        output = self.execute(answers, "--max-model-len", "auto", env={"NVIDIA_VISIBLE_DEVICES": visible})
         self.assertIn("from the authorized resource pool", output)
         config = json.loads(self.replicas.read_text())
-        self.assertEqual(set(config["gpu_pool"]), {device(n) for n in range(1, 5)})
+        self.assertEqual([member["devices"] for member in config["replicas"]], [[device(1)], [device(2)]])
         self.assertEqual(config["voice_instances"], {
             "ming": [None, None], "qwen": [device(3), device(4)], "enhance": [None, None],
         })
@@ -322,15 +323,24 @@ esac
         self.assertEqual(site["VOICE_ENHANCEMENT_MAX_CONCURRENCY"], "2")
         self.assertEqual(len(cli.services(site, config, "podman")), 9)
 
+    def test_keeps_individual_gpu_assignment_for_all_speech_services(self):
+        self.set_inventory()
+        answers = ["l", "", "1", "g", "", "3", "g", "", "5", "g", "", "6", "", "example.edu", "y"]
+        output = self.execute(answers)
+        for role in ("Ming", "Qwen TTS", "Resemble Enhance"):
+            self.assertIn(f"{role} device number", output)
+        self.assertEqual(json.loads(self.replicas.read_text())["voice_instances"], {
+            "ming": [device(2)], "qwen": [device(3)], "enhance": [device(4)],
+        })
+
     def test_legacy_fields_migrate_without_changing_explicit_vllm_settings(self):
         self.set_inventory()
-        answers = ["all", "l", "1", "4", "2", "3", "5", "6", "s", "s", "s", "", "example.edu", "y"]
+        answers = ["l", "1", "4", "s", "s", "s", "", "example.edu", "y"]
         self.execute(answers)
         config = json.loads(self.replicas.read_text())
         config.pop("pipeline_parallel")
         config.update(tensor_parallel=2, max_context=16384, max_concurrent=2)
         config.pop("voice_instances")
-        config.pop("gpu_pool")
         self.replicas.write_text(json.dumps(config))
         before = self.snapshot()
         self.execute()
@@ -341,7 +351,7 @@ esac
 
     def test_recovery_backs_up_invalid_config_and_keeps_site_credentials(self):
         self.set_inventory(mig=False)
-        answers = ["1", "l", "", "1", "1", "s", "s", "s", "", "example.edu", "y"]
+        answers = ["l", "", "1", "s", "s", "s", "", "example.edu", "y"]
         self.execute(answers)
         credentials = self.read_settings()
         invalid = b"broken\xff"
@@ -362,7 +372,7 @@ esac
 
     def test_saved_gpu_outside_current_inventory_triggers_recovery(self):
         self.set_inventory(mig=False)
-        answers = ["all", "l", "", "1", "1", "s", "s", "s", "", "example.edu", "y"]
+        answers = ["l", "", "1", "s", "s", "s", "", "example.edu", "y"]
         self.execute(answers)
         config = json.loads(self.replicas.read_text())
         config["replicas"][0]["devices"] = [device(999, "GPU")]
@@ -376,7 +386,7 @@ esac
 
     def test_refreshes_stale_generated_environment_after_confirmation(self):
         self.set_inventory(mig=False)
-        self.execute(["1", "l", "", "1", "1", "s", "s", "s", "", "example.edu", "y"])
+        self.execute(["l", "", "1", "s", "s", "s", "", "example.edu", "y"])
         original = self.environment.read_bytes()
         with self.environment.open("a") as settings:
             settings.write("STALE_SETTING=old\n")
@@ -390,6 +400,24 @@ esac
 
 
 class Validation(unittest.TestCase):
+    def test_gpu_discovery_respects_saved_scope_and_access(self):
+        uuids = [device(n, "GPU") for n in range(4)]
+        devices = {
+            uuid.lower(): cli.inventory.Device(uuid, "H200", str(index), aliases=[f"nvidia.com/gpu={index}"])
+            for index, uuid in enumerate(uuids)
+        }
+        devices[uuids[2].lower()].access = "denied by NVML"
+        devices[uuids[3].lower()].aliases.clear()
+        with patch.dict(os.environ, {"NVIDIA_VISIBLE_DEVICES": "all"}):
+            selected = cli.authorized_devices(devices, uuids[1:])
+        self.assertEqual([item.uuid for item in selected], [uuids[1]])
+
+    def test_auto_placement_retains_eligible_saved_ranks(self):
+        gpus = [cli.inventory.Device(device(n, "GPU"), "H200", str(n)) for n in range(4)]
+        previous = [{"devices": [gpus[3].uuid, gpus[1].uuid]}]
+        self.assertEqual(cli.allocate_llm((gpus, []), previous, 2, 2),
+                         [[gpus[3], gpus[1]], [gpus[0], gpus[2]]])
+
     def test_compose_renders_isolated_workers_with_assigned_gpus(self):
         if cli.installer.version("docker", "compose", "version", "--short") < (2, 24, 4):
             self.skipTest("Docker Compose 2.24.4+ is required to render this fixture")

@@ -18,7 +18,7 @@ cd Sahaya
 deploy/sahaya install
 ```
 
-Choose the GPU pool assigned to Sahaya by entering device numbers and ranges such as `1,3-5`. Use `all` only when every selectable device is assigned to Sahaya. Then choose the AI model, instance counts, device placements or supported CPU/remote modes, and the signup email domain. For local Qwen, select the pipeline size per instance. For Gemma, select an existing GGUF checkpoint or the offered download. Review the allocation summary and explicitly confirm any shared GPUs.
+Choose the AI model. For local Qwen, enter the instance count and pipeline size. The installer assigns GPUs automatically from the deployment account's eligible CDI devices and respects saved GPU restrictions and `NVIDIA_VISIBLE_DEVICES`. On a shared host, have your administrator restrict GPU access or provide an explicit GPU UUID list through `NVIDIA_VISIBLE_DEVICES`. For Gemma, choose a device and select an existing GGUF checkpoint or the offered download. Choose the speech-service modes, counts and devices, then enter the signup email domain. Review the allocation summary and explicitly confirm any shared GPUs.
 
 Run the same command again to resume an interrupted installation. Every deployment command prints its private diagnostic log path. Logs normally live in `.models/logs`, with per-checkout user-state and temporary-directory fallbacks if needed.
 

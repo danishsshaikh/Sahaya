@@ -57,7 +57,7 @@ def discover_devices():
     return devices
 
 
-def device_list(verbose=False, required=False):
+def device_list(show=False, required=False):
     diagnostics.step("Detect available GPU devices")
     try:
         devices = discover_devices()
@@ -67,22 +67,14 @@ def device_list(verbose=False, required=False):
         diagnostics.failure(error)
         print(diagnostics.redact(error))
         return {}
-    print("\nAvailable GPU devices")
-    print("Select only devices assigned to you. Container access is checked at startup.")
-    if devices and not verbose:
-        print(f'{"No.":>4}  {"Device":28} {"Total":>10} {"Free":>10}  Access')
-    for index, device in enumerate(devices.values(), 1):
-        memory = f"{device.free}/{device.total} MiB free/total" if device.free is not None else "VRAM unknown"
-        names = ", ".join(device.aliases) or "no matching CDI name"
-        parent = f" parent={device.parent}" if device.parent else ""
-        if verbose:
+    if show:
+        print("\nAvailable GPU devices")
+        print("Select only devices assigned to you. Container access is checked at startup.")
+        for index, device in enumerate(devices.values(), 1):
+            memory = f"{device.free}/{device.total} MiB free/total" if device.free is not None else "VRAM unknown"
+            names = ", ".join(device.aliases) or "no matching CDI name"
+            parent = f" parent={device.parent}" if device.parent else ""
             print(f"  {index:2}. {device.description} {device.uuid}{parent} {names}, {memory}, {device.access}")
-        else:
-            description = f"GPU slice {device.description}" if device.parent else device.description
-            total = f"{device.total / 1024:.1f} GiB" if device.total is not None else "unknown"
-            free = f"{device.free / 1024:.1f} GiB" if device.free is not None else "unknown"
-            access = "not selectable" if not device.aliases or device.access == "denied by NVML" else device.aliases[0]
-            print(f"{index:4}  {description:28} {total:>10} {free:>10}  {access} ({device.uuid})")
     return devices
 
 
@@ -97,35 +89,33 @@ def number(prompt, default, low, high, cast=int):
         print(f"Enter a value from {low} to {high}.")
 
 
-def select_pool(devices, previous=()):
-    eligible = {index: item.uuid for index, item in enumerate(devices.values(), 1)
-                if item.aliases and item.access != "denied by NVML"}
-    if not eligible:
-        return set()
-    defaults = [str(index) for index, uuid in eligible.items() if uuid in previous]
-    default = ",".join(defaults) if defaults and len(defaults) == len(previous) else ""
-    print("Select only devices assigned to this deployment. Use numbers, ranges such as 2-4, or all if every listed selectable device is yours.")
-    while True:
-        value = input(f"GPU resource pool [{default or 'none'}]: ").strip().lower() or default
-        if value == "all":
-            return set(eligible.values())
-        if value in ("", "none"):
-            return set()
-        chosen = set()
-        for part in value.split(","):
-            match = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part.strip())
-            if not match:
+def authorized_devices(devices, saved_pool):
+    visible = os.environ.get("NVIDIA_VISIBLE_DEVICES", "all")
+    allowed = {selector.strip().lower() for selector in visible.split(",")}
+    saved = None if saved_pool is None else {uuid.lower() for uuid in saved_pool}
+    return [
+        item for item in devices.values()
+        if item.aliases and item.access != "denied by NVML"
+        and (saved is None or item.uuid.lower() in saved)
+        and (visible.strip().lower() == "all" or item.uuid.lower() in allowed or item.index in allowed)
+    ]
+
+
+def allocate_llm(groups, previous, count, ranks):
+    available = [{item.uuid: item for item in group} for group in groups]
+    placements = [[] for _ in range(count)]
+    # Keep saved instances on their devices when the complete layout is still eligible.
+    for index, member in enumerate(previous[:count]):
+        uuids = member["devices"]
+        for group in available:
+            if len(set(uuids)) == len(uuids) == ranks and all(uuid in group for uuid in uuids):
+                placements[index] = [group.pop(uuid) for uuid in uuids]
                 break
-            first, last = int(match[1]), int(match[2] or match[1])
-            if first > last or first < 1 or last > len(devices):
-                break
-            selected = set(range(first, last + 1))
-            if not selected <= eligible.keys():
-                break
-            chosen.update(selected)
-        else:
-            return {eligible[index] for index in chosen}
-        print("Enter selectable device numbers or ranges separated by commas, all, or none.")
+    for placement in placements:
+        if not placement:
+            group = next(group for group in available if len(group) >= ranks)
+            placement.extend(group.pop(uuid) for uuid in list(group)[:ranks])
+    return placements
 
 
 def choose_device(devices, role, previous, assigned, rank=False, siblings=(), capability_floor=9, pool=None):
@@ -142,9 +132,13 @@ def choose_device(devices, role, previous, assigned, rank=False, siblings=(), ca
                and (not rank or not siblings or bool(item.parent) == bool(siblings[0].parent))
                and (not rank or not item.capability or float(item.capability) >= capability_floor)]
     if not options:
-        raise SetupError(f"No eligible GPU remains in the selected pool for {role}. Revise the pool or instance counts.")
+        raise SetupError(f"No eligible GPU remains in the authorized pool for {role}. Check the allocation or instance counts.")
     free = [index for index in options if eligible[index].uuid not in assigned]
     default = next((index for index in options if eligible[index].uuid == previous), "")
+    for index in options:
+        item = eligible[index]
+        memory = f", {item.free}/{item.total} MiB free/total" if item.free is not None else ""
+        print(f"  {index}. {item.description} ({item.uuid}, {item.aliases[0]}{memory})")
     while True:
         remaining = ", ".join(free) if free else "none"
         answer = input(f"{role} device number [{default or 'select'}] (unallocated: {remaining}, q to cancel): ").strip()
@@ -296,12 +290,11 @@ def configure_allocations(config, site, devices, instance, engine):
     edits = {}
     assigned = {}
     old_replicas = config["replicas"]
-    pool = select_pool(devices, config.get("gpu_pool", ()))
-    config["gpu_pool"] = sorted(pool)
+    selectable = authorized_devices(devices, config.get("gpu_pool"))
+    pool = {item.uuid for item in selectable}
     staging = stack.is_staging(config)
     capability_floor = 7.5 if staging else 9
     label = "Tyrone FP16" if staging else "production FP8"
-    selectable = [item for item in devices.values() if item.uuid in pool]
     production_available = any(not item.capability or float(item.capability) >= capability_floor for item in selectable)
     gemma_available = any((not item.capability or float(item.capability) >= 7.5)
                           and (item.total is None or item.total >= 8000) for item in selectable)
@@ -352,26 +345,30 @@ def configure_allocations(config, site, devices, instance, engine):
         tp = config.get("tensor_parallel", 1)
         if tp > 1:
             print(f"Keeping the configured tensor parallel size of {tp}.")
-        compatible = [item for item in selectable if not item.capability or float(item.capability) >= capability_floor]
-        parents = {item.parent for item in compatible if item.parent}
-        available_ranks = sum(item.uuid not in parents for item in compatible)
-        max_pp = min(64, available_ranks // (tp * count))
+        compatible = [
+            item for item in selectable
+            if (not item.capability or float(item.capability) >= capability_floor)
+            and (item.free is None or item.total is None
+                 or item.free >= math.ceil(item.total * config["gpu_memory_utilization"]))
+        ]
+        parents = {item.parent for item in devices.values() if item.parent}
+        ordered = sorted(compatible, key=lambda item: item.uuid in config.get("reserved_devices", []))
+        groups = ([item for item in ordered if not item.parent and item.uuid not in parents],
+                  [item for item in ordered if item.parent])
+        max_pp = max((size for size in range(1, 65)
+                      if sum(len(group) // (size * tp) for group in groups) >= count), default=0)
         if not max_pp:
-            raise SetupError("The selected pool has too few compatible devices for this LLM instance count and tensor layout.")
+            raise SetupError("Too few authorized GPUs with sufficient available memory for this LLM instance count and tensor layout.")
         pp = 1 if staging else number("Pipeline parallel size", min(config["pipeline_parallel"], max_pp), 1, max_pp)
+        placements = allocate_llm(groups, old_replicas, count, pp * tp)
         port = config["gateway_port"]
         if not site and instance != "sahaya" and port == 8000:
             port = 18000
         reserved_ports = {old["port"] for old in old_replicas}
         replicas = []
-        for replica in range(count):
+        for replica, chosen in enumerate(placements):
             old = old_replicas[replica] if replica < len(old_replicas) else {}
-            previous = old.get("devices", [])
-            chosen = []
-            for rank in range(pp * tp):
-                device = choose_device(devices, f"LLM instance {replica + 1}, rank {rank + 1}",
-                                       previous[rank] if rank < len(previous) else None, assigned, True, chosen, capability_floor, pool)
-                chosen.append(device)
+            for device in chosen:
                 assigned[device.uuid] = device
                 llm_devices.add(device.uuid)
             replica_port = old.get("port") or next(value for value in range(8001, 65536)
@@ -407,7 +404,7 @@ def configure_allocations(config, site, devices, instance, engine):
         if choice not in choices:
             raise SetupError(f"Invalid {role} deployment option.")
         if choice == "g" and not pool:
-            raise SetupError(f"{role} needs a GPU from the selected pool. Choose CPU, remote or skip where offered.")
+            raise SetupError(f"{role} needs an authorized GPU. Choose CPU, remote or skip where offered.")
         edits[local] = "true" if choice in ("g", "c") else "false"
         edits[podman] = edits[docker] = ""
         if url_key:
@@ -898,7 +895,7 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
     if running and (configure or rotate):
         raise SetupError("This deployment has running services. Stop them before setup changes configuration.")
     diagnostics.step("Detect available GPU devices")
-    devices = device_list(verbose) if configure or verbose else (discover_devices() if
+    devices = device_list() if configure or verbose else (discover_devices() if
               (config.get("managed_llm", True) or config.get("gemma_device") or config.get("reserved_devices")) else {})
     if not configure:
         try:
@@ -911,7 +908,7 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
             if not confirm("Back up the configuration and choose GPU allocations again?"):
                 raise SetupError("GPU reconfiguration declined. The existing files are unchanged.") from error
             configure, backup = True, True
-            devices = device_list(verbose)
+            devices = device_list()
     edits = {}
     if configure:
         edits = configure_allocations(config, site, devices, instance, engine)
