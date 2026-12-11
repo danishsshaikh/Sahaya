@@ -1,6 +1,8 @@
 """Checks and account-local tooling used by the deployment launcher."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import importlib.util
 import os
 from pathlib import Path
@@ -41,6 +43,10 @@ def run(*command, check=True, **options):
 def logged(label, *command, env=None, secrets=(), model_progress=False):
     diagnostics.step(label)
     diagnostics.remember(*secrets)
+    live = diagnostics.live_install()
+    if live:
+        env = {**(os.environ if env is None else env), "SAHAYA_LIVE_RELAY": "1",
+               "PYTHONUNBUFFERED": "1", "BUILDKIT_PROGRESS": "plain", "COMPOSE_PROGRESS": "plain"}
     description = diagnostics.command_text(command, env)
     diagnostics.event(f"Run: {description} (cwd {ROOT})", env=env)
     started = time.monotonic()
@@ -53,6 +59,13 @@ def logged(label, *command, env=None, secrets=(), model_progress=False):
             def record():
                 last_progress = 0.0
                 for line in process.stdout:
+                    if live:
+                        try:
+                            diagnostics.live_line(line, env=env, record=not logging_errors)
+                        except OSError as error:
+                            if not logging_errors:
+                                logging_errors.append(error)
+                        continue
                     line = diagnostics.redact(line, env)
                     if not logging_errors:
                         try:
@@ -96,6 +109,81 @@ def logged(label, *command, env=None, secrets=(), model_progress=False):
     if result:
         raise SetupError(f"{label} failed (exit {result}). Review the diagnostic log for the failing command.")
     print(f"  Done in {round(time.monotonic() - started)}s.", flush=True)
+
+
+@contextmanager
+def follow_startup_logs(engine, services):
+    """Follow only this deployment's containers, including ones created during startup."""
+    since = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    stop = threading.Event()
+    followers = {}
+    listing_error = None
+
+    def relay(process, prefix):
+        record = True
+        with process.stdout:
+            for line in process.stdout:
+                try:
+                    diagnostics.live_line(line, prefix=prefix, record=record)
+                except OSError as error:
+                    if record:
+                        record = False
+                        diagnostics.live_line(f"Cannot save startup logs: {error}", prefix=prefix,
+                                              record=False, file=sys.stderr)
+
+    def discover(*, final=False):
+        nonlocal listing_error
+        try:
+            result = subprocess.run([engine, "ps", "--all", "--no-trunc", "--format", "{{.ID}} {{.Names}} {{.Status}}"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=3)
+            if result.returncode:
+                raise SetupError(result.stderr.strip() or f"{engine} ps exited with status {result.returncode}")
+            rows = result.stdout.splitlines()
+        except (OSError, subprocess.SubprocessError, SetupError) as error:
+            if str(error) != listing_error:
+                listing_error = str(error)
+                diagnostics.live_line(f"Cannot discover startup logs: {error}", prefix="Installer", file=sys.stderr)
+            return
+        listing_error = None
+        for row in rows:
+            fields = row.split(maxsplit=2)
+            if len(fields) != 3:
+                continue
+            identifier, name, status = fields
+            if name not in services or identifier in followers or status.startswith(("Created", "Configured")):
+                continue
+            command = [engine, "logs", "--since", since, *([] if final else ["--follow"]), identifier]
+            try:
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, text=True, errors="replace")
+            except OSError as error:
+                diagnostics.live_line(f"Cannot follow startup logs: {error}", prefix=services[name], file=sys.stderr)
+                continue
+            reader = threading.Thread(target=relay, args=(process, services[name]), daemon=True)
+            followers[identifier] = (process, reader, final)
+            reader.start()
+
+    def monitor():
+        while not stop.is_set():
+            discover()
+            stop.wait(1)
+        discover(final=True)
+
+    diagnostics.live_line("Following service logs through startup and verification", prefix="Installer")
+    watcher = threading.Thread(target=monitor, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join()
+        # Give a final one-shot log read time to finish if readiness completed
+        # before the next discovery poll. Stop only the local log clients.
+        for process, reader, final in followers.values():
+            if final:
+                reader.join(timeout=1)
+            diagnostics.stop_process(process)
+            reader.join(timeout=2)
 
 
 def confirm(question):

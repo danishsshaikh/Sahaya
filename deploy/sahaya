@@ -3,6 +3,7 @@ set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 action=unknown
 verbose=false
+live=false
 for argument in "$@"; do
   case "$argument" in
     inspect|install|setup|download|build|start|status|verify|restart|stop|apply|logs)
@@ -69,6 +70,7 @@ trap 'printf "\nInstallation interrupted. Rerun to resume.\n" >&2; exit 130' INT
 # Bootstrap must also work before a suitable Python interpreter exists.
 bootstrap_run() {
   log_event "Run: $operation ($1)"
+  if [ "$live" = true ]; then printf '%s\n' "$operation."; fi
   {
     result=0
     "$@" </dev/null 2>&1 || result=$?
@@ -94,9 +96,10 @@ bootstrap_run() {
         line = "[credential-bearing output redacted]"
       gsub(/[[:cntrl:]]/, "", line)
       print stamp, line
+      fflush()
     }
   ' stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)" | {
-    if [ "$verbose" = true ]; then tee -a "$log" >&2; else cat >>"$log"; fi
+    if [ "$verbose" = true ] || [ "$live" = true ]; then tee -a "$log" >&2; else cat >>"$log"; fi
   }
   result=$(cat "$stage/status")
   log_event "Exit $result: $operation"
@@ -146,6 +149,7 @@ while :; do
   esac
 done
 
+if [ "$action" = install ]; then live=true; fi
 umask 077
 operation="Create the private Python tooling directory"
 mkdir -p "$tools"

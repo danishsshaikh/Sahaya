@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -667,13 +668,126 @@ class Validation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "example"
             log.touch(mode=0o600)
-            with patch.dict(os.environ, {"SAHAYA_DIAGNOSTIC_LOG": str(log)}):
+            with patch.dict(os.environ, {"SAHAYA_DIAGNOSTIC_LOG": str(log), "SAHAYA_INSTALL_LIVE": "1"}):
                 result = cli.diagnostics.run([sys.executable, "-c", "import sys; print(sys.stdin.read())"],
-                                             input="operator-private-input", text=True,
+                                             input="operator-private-input", text=True, live_output=True,
                                              capture_output=True, private_output=True)
             self.assertIn("operator-private-input", result.stdout)
             self.assertNotIn("operator-private-input", log.read_text())
             self.assertIn("Subprocess output omitted", log.read_text())
+
+    def test_live_gpu_preflight_keeps_captured_output_for_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "deployment.log"
+            log.touch(mode=0o600)
+            script = "import sys; print('SAHAYA_GPU_REPORT sample'); print('check failed', file=sys.stderr); sys.exit(5)"
+            with (patch.dict(os.environ, {"SAHAYA_DIAGNOSTIC_LOG": str(log), "SAHAYA_INSTALL_LIVE": "1"}),
+                  patch.object(sys, "stdout", io.StringIO()) as stdout, patch.object(sys, "stderr", io.StringIO()) as stderr):
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    cli.diagnostics.run([sys.executable, "-c", script], text=True, capture_output=True,
+                                        live_output=True, prefix="vLLM-1 GPU preflight")
+            self.assertEqual(caught.exception.stdout, "SAHAYA_GPU_REPORT sample\n")
+            self.assertEqual(caught.exception.stderr, "check failed\n")
+            self.assertIn("[vLLM-1 GPU preflight] SAHAYA_GPU_REPORT sample", stdout.getvalue())
+            self.assertIn("[vLLM-1 GPU preflight] check failed", stderr.getvalue())
+
+    def test_install_streams_stdout_and_stderr_before_command_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "deployment.log"
+            log.touch(mode=0o600)
+            release = root / "release"
+            script = """import pathlib, sys, time
+print('Build layer downloaded', flush=True)
+print('GPU probe stderr fixture-private-value', file=sys.stderr, flush=True)
+until = time.monotonic() + 6
+while not pathlib.Path(sys.argv[1]).exists() and time.monotonic() < until:
+    time.sleep(0.01)
+"""
+            original = cli.diagnostics.live_line
+            seen = set()
+            ready = threading.Event()
+
+            def observe(line, **options):
+                original(line, **options)
+                seen.add(line.split()[0])
+                if {"Build", "GPU"} <= seen:
+                    ready.set()
+
+            with (patch.dict(os.environ, {"SAHAYA_INSTALL_LIVE": "1", "SAHAYA_DIAGNOSTIC_LOG": str(log)}),
+                  patch.object(cli.diagnostics, "live_line", side_effect=observe),
+                  patch.object(sys, "stdout", io.StringIO()) as stdout, patch.object(sys, "stderr", io.StringIO())):
+                worker = threading.Thread(target=cli.installer.logged,
+                    args=("Building fixture", sys.executable, "-c", script, str(release)),
+                    kwargs={"secrets": ("fixture-private-value",)})
+                worker.start()
+                try:
+                    self.assertTrue(ready.wait(4), stdout.getvalue())
+                    self.assertTrue(worker.is_alive())
+                    self.assertIn("GPU probe stderr [redacted]", stdout.getvalue())
+                finally:
+                    release.touch()
+                    worker.join(7)
+            self.assertFalse(worker.is_alive())
+            self.assertIn("Build layer downloaded", log.read_text())
+            self.assertNotIn("fixture-private-value", log.read_text())
+
+    def test_install_follows_only_selected_containers_and_reaps_log_clients(self):
+        for engine in ("podman", "docker"):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                log = root / "deployment.log"
+                log.touch(mode=0o600)
+                fake = root / engine
+                fake.write_text(f"#!{sys.executable}\n" + """import os, pathlib, signal, sys
+if sys.argv[1] == 'ps':
+    print('first stage-vllm-1 Up 1 second')
+    print('second stage-ming3-tts Up 1 second')
+    print('other other-ming3-tts Up 1 second')
+elif sys.argv[1] == 'logs':
+    assert '--since' in sys.argv and '--follow' in sys.argv
+    marker = pathlib.Path(os.environ['TEST_LOG_DIRECTORY']) / sys.argv[-1]
+    def stopped(*_):
+        marker.touch()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stopped)
+    print(sys.argv[-1] + ' loading fixture weights', flush=True)
+    signal.pause()
+""")
+                fake.chmod(0o700)
+                original = cli.diagnostics.live_line
+                ready = threading.Event()
+                seen = set()
+
+                def observe(line, **options):
+                    original(line, **options)
+                    if "loading fixture" in line:
+                        seen.add(options["prefix"])
+                    if {"vLLM-1", "Ming-1"} <= seen:
+                        ready.set()
+
+                with (patch.dict(os.environ, {"SAHAYA_DIAGNOSTIC_LOG": str(log), "TEST_LOG_DIRECTORY": str(root),
+                                              "PATH": str(root) + os.pathsep + os.environ["PATH"]}),
+                      patch.object(sys, "stdout", io.StringIO()) as output,
+                      patch.object(cli.diagnostics, "live_line", side_effect=observe)):
+                    with cli.installer.follow_startup_logs(engine, {"stage-vllm-1": "vLLM-1", "stage-ming3-tts": "Ming-1"}):
+                        self.assertTrue(ready.wait(4), output.getvalue())
+                        self.assertFalse((root / "first").exists())
+                self.assertTrue((root / "first").exists())
+                self.assertTrue((root / "second").exists())
+                self.assertIn("[vLLM-1] first loading fixture weights", log.read_text())
+                self.assertIn("[Ming-1] second loading fixture weights", output.getvalue())
+                self.assertNotIn("other loading fixture weights", log.read_text())
+
+    def test_install_reports_the_service_and_exit_reason_on_failed_readiness(self):
+        site = {"SAHAYA_LOCAL_MING": "false", "SAHAYA_LOCAL_QWEN": "false", "SAHAYA_WITH_VIDEO": "false"}
+        state = json.dumps({"Status": "exited", "ExitCode": 7, "Error": "fixture startup failure"})
+        with (patch.dict(os.environ, {"SAHAYA_INSTALL_LIVE": "1"}), patch.object(cli.installer, "output", return_value=state),
+              patch.object(sys, "stdout", io.StringIO()) as stdout, patch.object(sys, "stderr", io.StringIO()) as stderr):
+            with self.assertRaisesRegex(cli.SetupError, "Sahaya: exited, exit 7.*fixture startup failure"):
+                cli.readiness(site, {"managed_llm": False}, "podman", wait=True)
+        self.assertIn("[Sahaya] Stopped", stdout.getvalue())
+        self.assertIn("fixture startup failure", stderr.getvalue())
 
     def test_llm_start_creates_missing_networks_with_diagnostics_enabled(self):
         stack = cli.stack

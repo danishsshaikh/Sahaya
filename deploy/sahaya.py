@@ -890,7 +890,7 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
         raise SetupError("Supplementary groups require crun. Select a compatible runtime or ask the administrator for direct device access.")
     if guide:
         print("[OK] Container runtime and networking checks passed.")
-        print("\nStep 2 of 6: Configure Sahaya")
+        print("\nStep 2 of 6: Configure Sahaya", flush=True)
     diagnostics.step("Step 2 of 6: Configure Sahaya" if guide else "Configure Sahaya", phase=guide)
     template_path = stack.ROOT / "replicas.example.json"
     template = read_replicas(read_config_file(template_path, private=False), template_path)
@@ -1253,13 +1253,26 @@ def services(site, config, engine):
     return names
 
 
+def service_log_name(role, config):
+    for start, label in (("LLM instance", "vLLM"), ("Ming TTS", "Ming"), ("Qwen TTS", "Qwen")):
+        if role == start or role.startswith(start + " "):
+            return f"{label}-{role.removeprefix(start).strip() or '1'}"
+    return {"Application": "Sahaya", "AI model": "HAProxy" if config.get("managed_llm", True) else "Gemma",
+            "Video renderer": "Renderer"}.get(role, role)
+
+
 def readiness(site, config, engine, wait=False):
     selected = services(site, config, engine)
-    deadline = time.monotonic() + 600
+    started = time.monotonic()
+    deadline = started + 600
+    next_update = started + 15
+    live = diagnostics.live_install()
+    if live and wait:
+        diagnostics.live_line("Checking service readiness", prefix="Installer")
     previous = {}
     while True:
         states = {}
-        terminal_llm_failure = False
+        failures = []
         for role, name in selected.items():
             state = installer.output(engine, "inspect", "--format", "{{json .State}}", name, private_output=True)
             info = json.loads(state) if state else {}
@@ -1285,22 +1298,43 @@ def readiness(site, config, engine, wait=False):
             else:
                 states[role] = "Stopped" if status in {"exited", "stopped", "created"} else (
                     "Starting" if status == "restarting" else "Unavailable")
-            if role.startswith("LLM instance ") and (info.get("OOMKilled") or status in ("exited", "dead")):
-                terminal_llm_failure = True
+            if (live or role.startswith("LLM instance ")) and (info.get("OOMKilled") or status in ("exited", "dead")):
+                detail = "out of memory" if info.get("OOMKilled") else f"{status}, exit {info.get('ExitCode', 'unknown')}"
+                if info.get("Error"):
+                    detail += f" ({info['Error']})"
+                failures.append(f"{service_log_name(role, config)}: {detail}")
         if states != previous:
             for role, state in states.items():
                 if state != previous.get(role):
-                    print(f"  {role:17} {state}", flush=True)
+                    if live:
+                        diagnostics.live_line(state, prefix=service_log_name(role, config))
+                    else:
+                        print(f"  {role:17} {state}", flush=True)
             previous = states
         if not wait or all(state == "Ready" for state in states.values()):
             return states
-        if terminal_llm_failure or time.monotonic() >= deadline:
-            if config.get("managed_llm", True) and any(role.startswith("LLM instance ") and state != "Ready"
-                                                       for role, state in states.items()):
+        now = time.monotonic()
+        if failures or now >= deadline:
+            llm_pending = config.get("managed_llm", True) and any(
+                role.startswith("LLM instance ") and state != "Ready" for role, state in states.items())
+            if live:
+                pending = ", ".join(f"{service_log_name(role, config)} ({state})"
+                                    for role, state in states.items() if state != "Ready")
+                reason = ". ".join(failures) if failures else f"Readiness timed out waiting for {pending}"
+                diagnostics.live_line(reason, prefix="Installer", file=sys.stderr)
+            if llm_pending:
                 _, _, llm = commands(site, engine)
                 run(*llm, "status", check=False)
+            if live:
+                raise SetupError(reason)
+            if llm_pending:
                 raise SetupError("An LLM instance failed to become ready. Check its startup diagnostic for GPU memory and context fit.")
             raise SetupError("Some services did not become ready. Run deploy/sahaya status --verbose and see the installation log.")
+        if live and now >= next_update:
+            pending = ", ".join(f"{service_log_name(role, config)} ({state})"
+                                for role, state in states.items() if state != "Ready")
+            diagnostics.live_line(f"Waiting for {pending} ({int(now - started)}s elapsed)", prefix="Installer")
+            next_update = now + 15
         time.sleep(5)
 
 
@@ -1365,6 +1399,8 @@ def operate(action, engine, site, config):
         if engine == "docker" and config.get("llm_backend") == "gemma":
             installer.logged("Preparing the Gemma runtime", *app, "pull", "llama-gemma")
     elif action == "start":
+        if diagnostics.live_install():
+            diagnostics.live_line("Checking running containers and GPU assignments", prefix="Installer")
         names = active_names(engine)
         service_names = set(services(site, config, engine).values())
         remove_stale_voice_containers(engine, instance, service_names, names)
@@ -1433,15 +1469,23 @@ def operate(action, engine, site, config):
         else:
             acceptance += ["--base-url", site.get("SAHAYA_LLM_VERIFY_URL") or site["OPENAI_BASE_URL"],
                            "--model", site["OPENAI_MODELS"]]
-        for key in ("MING3_TTS_BASE_URL", "QWEN3_TTS_BASE_URL"):
+        for key, label in (("MING3_TTS_BASE_URL", "Ming"), ("QWEN3_TTS_BASE_URL", "Qwen")):
             url = site.get(key)
             if url:
+                if diagnostics.live_install():
+                    diagnostics.live_line("Checking remote service readiness", prefix=label)
                 health = json.loads(run(*curl, url.rstrip("/") + "/health", capture_output=True, private_output=True).stdout)
                 if not health.get("ok") or not health.get("modelLoaded"):
                     raise SetupError(f"Remote endpoint configured by {key} is not ready.")
         if site.get("SAHAYA_WITH_ENHANCEMENT") == "true":
+            if diagnostics.live_install():
+                diagnostics.live_line("Checking voice enhancement readiness", prefix="Sahaya")
             verify_enhancement(site, config, engine, app)
-        run(*acceptance, env={**os.environ, "SAHAYA_ACCEPTANCE_TOKEN": site.get("OPENAI_API_KEY", "")})
+        env = {**os.environ, "SAHAYA_ACCEPTANCE_TOKEN": site.get("OPENAI_API_KEY", "")}
+        if diagnostics.live_install():
+            installer.logged("Verifying model inference", *acceptance, env=env)
+        else:
+            run(*acceptance, env=env)
         print("Inference verification passed.")
     return 0
 
@@ -1693,6 +1737,8 @@ def main():
     parser.add_argument("--rotate-credentials", action="store_true", help="Replace gateway and session credentials")
     parser.add_argument("--max-model-len", help="vLLM context policy: model, auto, or an explicit token count")
     args = parser.parse_args()
+    if args.action == "install":
+        os.environ["SAHAYA_INSTALL_LIVE"] = "1"
     installer.VERBOSE = args.verbose
     diagnostics.verbose = args.verbose
     diagnostics.step(f"{args.action.capitalize()} Sahaya", phase=True)
@@ -1722,7 +1768,7 @@ def main():
             os.umask(0o077)
             if args.action == "install":
                 print("\n========================================\n            SAHAYA INSTALLER\n========================================")
-                print("\nStep 1 of 6: Check the server")
+                print("\nStep 1 of 6: Check the server", flush=True)
                 diagnostics.step("Step 1 of 6: Check the server", phase=True)
             existing = parse_env(read_config_file(SITE)) if SITE.is_file() else {}
             engine = args.engine or existing.get("SAHAYA_DEPLOY_ENGINE", "podman")
@@ -1734,6 +1780,8 @@ def main():
                     installer.hf_python()
                 return 0
         site, config = load_deployment(args, prepare=args.action in ("download", "build", "start"))
+        if args.action == "install":
+            diagnostics.remember(*(value for name, value in site.items() if diagnostics.SECRET.search(name)))
         engine = args.engine or site.get("SAHAYA_DEPLOY_ENGINE", "podman")
         if args.action == "download":
             download(site, config)
@@ -1748,14 +1796,15 @@ def main():
                 devices = discover_devices()
                 validate_setup(config, site, devices, site.get("OPENAI_API_KEY"), check_budget=False)
             if args.action == "install":
-                print("\nStep 3 of 6: Prepare models")
+                print("\nStep 3 of 6: Prepare models", flush=True)
                 diagnostics.step("Step 3 of 6: Prepare models", phase=True)
             if not assets.pending(site, config):
                 print("Reusing verified model files.")
             ensure_assets(site, config)
         if args.action == "install":
-            print("\nStep 4 of 6: Prepare container images")
+            print("\nStep 4 of 6: Prepare container images", flush=True)
             diagnostics.step("Step 4 of 6: Prepare container images", phase=True)
+            diagnostics.live_line("Checking required local images", prefix="Installer")
         if args.action in ("install", "start", "restart"):
             if not images_ready(site, config, engine, instance, app):
                 if not confirm("Required images are missing. Build the selected images now?"):
@@ -1771,15 +1820,19 @@ def main():
             elif args.action == "install":
                 print("Reusing existing container images.")
         if args.action == "install":
-            print("\nStep 5 of 6: Start Sahaya")
+            print("\nStep 5 of 6: Start Sahaya", flush=True)
             diagnostics.step("Step 5 of 6: Start Sahaya", phase=True)
             if not confirm("Start the selected services and any configured GPU workloads now?"):
                 print("Installation paused. Resume with deploy/sahaya install or start when approved.")
                 return 0
-            operate("start", engine, site, config)
-            print("\nStep 6 of 6: Verify the deployment")
-            diagnostics.step("Step 6 of 6: Verify the deployment", phase=True)
-            operate("verify", engine, site, config)
+            labels = {name: service_log_name(role, config) for role, name in services(site, config, engine).items()}
+            if site.get("SAHAYA_WITH_POSTGRES") == "true":
+                labels[f"{instance}-postgres" + ("-1" if engine == "docker" else "")] = "PostgreSQL"
+            with installer.follow_startup_logs(engine, labels):
+                operate("start", engine, site, config)
+                print("\nStep 6 of 6: Verify the deployment", flush=True)
+                diagnostics.step("Step 6 of 6: Verify the deployment", phase=True)
+                operate("verify", engine, site, config)
             print(f"\nInstallation completed successfully. Application: http://localhost:{site.get('SAHAYA_HTTP_PORT', '3000')}")
             print("Check services: deploy/sahaya status\nStop services:  deploy/sahaya stop")
             return 0

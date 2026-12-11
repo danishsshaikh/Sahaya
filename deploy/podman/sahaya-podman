@@ -209,7 +209,10 @@ build_images() {
 ensure_network() {
   local name=$1
   shift
-  podman network exists "$name" 2>/dev/null || podman network create "$@" "$name" >/dev/null
+  if ! podman network exists "$name" 2>/dev/null; then
+    printf 'Creating network %s\n' "$name"
+    podman network create "$@" "$name"
+  fi
 }
 
 gpu_args() {
@@ -257,6 +260,7 @@ verify_parent_ming_gpus() {
     uuid=$(voice_setting MING3_GPU_DEVICES "$index" "$(env_value MING3_GPU_DEVICE)")
     if ! ming_parent_mig "$uuid"; then continue; fi
     device=$(voice_setting PODMAN_MING_GPU_DEVICES "$index" "$(env_value PODMAN_MING_GPU_DEVICE)")
+    printf '[Ming-%s] Checking CUDA access and isolation for %s\n' "$index" "$uuid"
     if ! MING_MIG_ARGS[$index]=$("${SAHAYA_DEPLOY_PYTHON:-python3}" -B "$ROOT_DIR/deploy/llm/inventory.py" "$uuid" "$device"); then
       printf 'Cannot resolve authorized MIG device %s through parent CDI %s.\n' "$uuid" "$device" >&2
       return 1
@@ -302,7 +306,7 @@ run_ming() {
     --volume "$DATA_DIR/cache/huggingface:/cache/huggingface:z" \
     --health-cmd "python -c \"import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8773/health'))['ok']\"" \
     --health-interval 20s --health-timeout 10s --health-retries 30 --health-start-period 180s \
-    "$MING_IMAGE" >/dev/null
+    "$MING_IMAGE"
 }
 
 run_qwen() {
@@ -332,7 +336,7 @@ run_qwen() {
     --volume "$DATA_DIR/cache/huggingface:/cache/huggingface:z" \
     --health-cmd "python -c \"import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8771/health'))['ok']\"" \
     --health-interval 20s --health-timeout 10s --health-retries 30 --health-start-period 180s \
-    "$QWEN_IMAGE" >/dev/null
+    "$QWEN_IMAGE"
 }
 
 run_gemma() {
@@ -359,7 +363,7 @@ run_gemma() {
     --health-interval 15s --health-timeout 5s --health-retries 20 --health-start-period 120s \
     "$image" --model "/models/$model_file" --host 0.0.0.0 --port 8080 \
     --n-gpu-layers "$(env_value GEMMA_GPU_LAYERS 99)" \
-    --ctx-size "$(env_value GEMMA_CONTEXT_SIZE 8192)" ${extra[@]+"${extra[@]}"} >/dev/null
+    --ctx-size "$(env_value GEMMA_CONTEXT_SIZE 8192)" ${extra[@]+"${extra[@]}"}
   unset LLAMA_API_KEY
 }
 
@@ -373,7 +377,7 @@ run_postgres() {
     --volume "$DATA_DIR/postgres:/var/lib/postgresql/data:U,Z" \
     --health-cmd 'pg_isready -U openmaic -d openmaic' \
     --health-interval 5s --health-timeout 5s --health-retries 10 --health-start-period 5s \
-    docker.io/library/postgres:16 >/dev/null
+    docker.io/library/postgres:16
 }
 
 run_render() {
@@ -391,7 +395,7 @@ run_render() {
     "${render_env[@]}" \
     --health-cmd "node -e \"fetch('http://127.0.0.1:9000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))\"" \
     --health-interval 15s --health-timeout 5s --health-retries 10 --health-start-period 30s \
-    "$RENDER_IMAGE" >/dev/null
+    "$RENDER_IMAGE"
 }
 
 run_app() {
@@ -432,7 +436,7 @@ run_app() {
   while IFS= read -r endpoint; do
     args+=(--env "$endpoint")
   done < <(container_endpoint_defaults)
-  podman_with_runtime "${args[@]}" ${PODMAN_APP_LIMITS[@]+"${PODMAN_APP_LIMITS[@]}"} "$APP_IMAGE" >/dev/null
+  podman_with_runtime "${args[@]}" ${PODMAN_APP_LIMITS[@]+"${PODMAN_APP_LIMITS[@]}"} "$APP_IMAGE"
 }
 
 start_service() {
@@ -440,8 +444,10 @@ start_service() {
   shift
   if [[ ${SAHAYA_RESUME_RUNNING:-false} == true &&
     $(podman container inspect --format '{{.State.Running}}' "$INSTANCE-$name" 2>/dev/null || true) == true ]]; then
+    printf '%s is already running\n' "$INSTANCE-$name"
     return
   fi
+  printf 'Starting %s\n' "$INSTANCE-$name"
   "$@"
 }
 
@@ -450,11 +456,13 @@ probe_selected_gpu() {
   local command=(podman)
   if [[ -n "$PODMAN_OCI_RUNTIME" ]]; then command+=(--runtime "$PODMAN_OCI_RUNTIME"); fi
   gpu_args "$device"
+  printf 'Checking GPU access for %s\n' "$role"
   if ! visible=$(timeout 25 "${command[@]}" run --rm --pull=never --network none \
     "${GPU_ARGS[@]}" --entrypoint nvidia-smi "$image" -L); then
     printf 'Cannot access the selected %s GPU inside its container. Ask the administrator to check CDI and device permissions.\n' "$role" >&2
     return 1
   fi
+  if [[ ${SAHAYA_INSTALL_LIVE:-} == 1 ]]; then printf '%s\n' "$visible"; fi
   kind=${uuid%%-*}
   visible=$(grep -oE "\(UUID: $kind-[0-9a-fA-F-]+\)" <<<"$visible" || true)
   if [[ "$visible" != "(UUID: $uuid)" ]]; then

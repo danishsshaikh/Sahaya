@@ -334,6 +334,7 @@ def probe_replicas(run, engine, image, replicas, config, weights, keep_groups, i
                 str(config["pipeline_parallel"]), str(config.get("max_context", "model")),
                 str(config["gpu_memory_utilization"]), config.get("profile", "production"),
                 *([f"/weights/{assistant_path()}"] if is_gemma(config) else []), timeout=150, capture_output=True,
+                live_output=True, prefix=f"vLLM-{index} GPU preflight",
             )
             probe_report(result.stdout)
             print(json.dumps({"replica": index, "check": "cuda_nccl_pp", "result": "pass"}))
@@ -419,6 +420,8 @@ def main():
             kwargs.setdefault("stdin", subprocess.DEVNULL)
         else:
             kwargs.pop("private_output", None)
+            kwargs.pop("live_output", None)
+            kwargs.pop("prefix", None)
         return launch([*engine, *command], check=True, text=True, **kwargs)
 
     def names(label, all_containers=True):
@@ -543,6 +546,8 @@ def main():
         networks = set(run("network", "ls", "--format", "{{.Name}}", capture_output=True).stdout.splitlines())
         for name, internal in [(client_network, False), (backend_network, True)]:
             if name not in networks:
+                if diagnostics and diagnostics.live_install():
+                    print(f"[HAProxy] Creating network {name}", flush=True)
                 run("network", "create", *(["--internal"] if internal else []), name)
             else:
                 inspection = run("network", "inspect", name, capture_output=True)
@@ -553,6 +558,8 @@ def main():
             for index, replica in enumerate(starting, 1):
                 if replica is None:
                     continue
+                if diagnostics and diagnostics.live_install():
+                    print(f"[vLLM-{index}] Creating inference container", flush=True)
                 health = ("python3 -c \"import urllib.request; "
                           f"urllib.request.urlopen('http://127.0.0.1:{replica['port']}/health', timeout=3)\"")
                 run("run", "-d", "--pull=never", "--restart=unless-stopped",
@@ -564,7 +571,7 @@ def main():
                     "--volume", f"{namespace}-vllm-cache-{index}:/root/.cache/vllm",
                     "-e", "VLLM_CACHE_ROOT=/root/.cache/vllm",
                     "-e", "VLLM_API_KEY", config["image"], *replica_args(config, replica),
-                    env={**os.environ, "VLLM_API_KEY": token})
+                    env={**os.environ, "VLLM_API_KEY": token}, prefix=f"vLLM-{index}")
             # The generated gateway configuration contains no credentials.
             if not replace_gateway:
                 return
@@ -573,16 +580,18 @@ def main():
                 file.write(gateway)
             os.chmod(file.name, 0o644)  # no secrets; HAProxy's non-root UID must read it
             os.replace(file.name, config_path)
+            if diagnostics and diagnostics.live_install():
+                print("[HAProxy] Checking gateway configuration and starting the gateway", flush=True)
             run("run", "--rm", "--pull=never", "--network", backend_network,
                 "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z",
-                "--entrypoint", "haproxy", HAPROXY, "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg")
+                "--entrypoint", "haproxy", HAPROXY, "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg", prefix="HAProxy")
             publish = f"{config['gateway_bind']}:{config['gateway_port']}:{config['gateway_port']}"
             if reconciling:
                 remove(names(gateway_label))
             run("run", "-d", "--pull=never", "--restart=unless-stopped",
                 "--name", gateway_name, "--label", gateway_label,
                 "--network", client_network, "--network", backend_network, "-p", publish,
-                "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z", HAPROXY)
+                "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z", HAPROXY, prefix="HAProxy")
         except (subprocess.SubprocessError, OSError):
             if not reconciling:
                 remove(names(gateway_label))

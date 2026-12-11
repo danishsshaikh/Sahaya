@@ -8,6 +8,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import threading
 import traceback
 
 SECRET = re.compile(r"token|secret|authorization|passwd|password|api[_-]?key|access[_-]?key|"
@@ -21,6 +22,11 @@ stage = ""
 operation = ""
 verbose = False
 _secrets = set()
+_output_lock = threading.Lock()
+
+
+def live_install():
+    return os.environ.get("SAHAYA_INSTALL_LIVE") == "1"
 
 
 def remember(*values):
@@ -49,7 +55,7 @@ def redact(value, env=None):
     return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]", "", text)
 
 
-def event(message, *, env=None):
+def event(message, *, env=None, echo=True):
     path = os.environ.get("SAHAYA_DIAGNOSTIC_LOG")
     if not path:
         return
@@ -60,8 +66,27 @@ def event(message, *, env=None):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise PermissionError("The deployment log must be private and owned by the deployment account.")
         log.write(lines)
-    if verbose:
+    if verbose and echo:
         print(lines, file=sys.stderr, end="", flush=True)
+
+
+def live_line(line, *, prefix="", env=None, record=True, file=None):
+    label = f"[{prefix}] " if prefix else ""
+    line = label + redact(line, env).rstrip("\r\n")
+    with _output_lock:
+        if record:
+            event(line, env=env, echo=False)
+        print(line, file=file, flush=True)
+
+
+def stop_process(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def step(label, *, phase=False):
@@ -103,7 +128,53 @@ def command_text(command, env=None):
     return shlex.join(arguments)
 
 
-def run(command, *, check=True, private_output=False, **options):
+def run_live(command, *, capture=False, timeout=None, text=False, prefix="", **options):
+    env = options.get("env")
+    record = os.environ.get("SAHAYA_LIVE_RELAY") != "1"
+    output = ([], [])
+    logging_errors = []
+    timeout_error = None
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors="replace", **options) as process:
+        def relay(stream, captured, file):
+            for line in stream:
+                if capture:
+                    captured.append(line)
+                try:
+                    live_line(line, prefix=prefix, env=env, record=record and not logging_errors, file=file)
+                except OSError as error:
+                    if not logging_errors:
+                        logging_errors.append(error)
+
+        readers = [threading.Thread(target=relay, args=(stream, captured, file), daemon=True)
+                   for stream, captured, file in zip((process.stdout, process.stderr), output, (sys.stdout, sys.stderr))]
+        for reader in readers:
+            reader.start()
+        try:
+            result = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            stop_process(process)
+            timeout_error = error
+        except KeyboardInterrupt:
+            stop_process(process)
+            raise
+        finally:
+            for reader in readers:
+                reader.join(timeout=2)
+        if logging_errors:
+            raise logging_errors[0]
+    stdout = stderr = None
+    if capture:
+        stdout, stderr = ("".join(lines) for lines in output)
+        if not text:
+            stdout, stderr = stdout.encode(), stderr.encode()
+    if timeout_error:
+        timeout_error.output, timeout_error.stderr = stdout, stderr
+        raise timeout_error
+    return subprocess.CompletedProcess(command, result, stdout, stderr)
+
+
+def run(command, *, check=True, private_output=False, live_output=False, prefix="", **options):
     if not os.environ.get("SAHAYA_DIAGNOSTIC_LOG"):
         return subprocess.run(command, check=check, **options)
     env = options.get("env")
@@ -112,17 +183,22 @@ def run(command, *, check=True, private_output=False, **options):
     stderr = options.pop("stderr", None)
     description = command_text(command, env)
     event(f"Run: {description} (cwd {options.get('cwd') or os.getcwd()})", env=env)
+    stream = (live_install() and not private_output and "input" not in options and stdout is None and stderr is None
+              and (live_output or not capture))
     try:
-        result = subprocess.run(command, check=False,
-                                stdout=subprocess.PIPE if stdout in (None, subprocess.DEVNULL) else stdout,
-                                stderr=subprocess.PIPE if stderr is None else stderr, **options)
+        if stream:
+            result = run_live(command, prefix=prefix, capture=capture, **options)
+        else:
+            result = subprocess.run(command, check=False,
+                                    stdout=subprocess.PIPE if stdout in (None, subprocess.DEVNULL) else stdout,
+                                    stderr=subprocess.PIPE if stderr is None else stderr, **options)
     except (OSError, subprocess.SubprocessError) as error:
         failure(error)
         raise
     event(f"Exit {result.returncode}: {description}", env=env)
     if private_output:
         event("Subprocess output omitted because it may contain private configuration.")
-    else:
+    elif not stream:
         for stream, value in (("stdout", result.stdout), ("stderr", result.stderr)):
             if value:
                 event(f"{stream}:\n{value}", env=env)
