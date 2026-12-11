@@ -120,8 +120,8 @@ def validate(config):
     replicas = config["replicas"]
     if not isinstance(replicas, list) or not 1 <= len(replicas) <= 32:
         raise ValueError("Configure between 1 and 32 LLM instances")
-    if gemma_t4 and (len(replicas) != 1 or config.get("reserved_devices") or not address.is_loopback):
-        raise ValueError("Tyrone Gemma T4 requires one instance, a loopback gateway and no additional local GPU allocations")
+    if gemma_t4 and (len(replicas) != 1 or not address.is_loopback):
+        raise ValueError("Tyrone Gemma T4 requires one instance and a loopback gateway")
     expected = config["pipeline_parallel"] * tp
     reserved = config.get("reserved_devices", [])
     if not isinstance(reserved, list) or any(not isinstance(d, str) or not UUID.fullmatch(d) for d in reserved):

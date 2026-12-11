@@ -273,38 +273,92 @@ def gemma_device_fits(item, utilization, releasing=False, t4=False):
             and (releasing or item.free is None or item.free >= budget))
 
 
-def configure_allocations(config, site, devices, instance, engine):
+def available_instance(engine, instance, automatic=False):
+    diagnostics.step(f"Check for container, network and data directory conflicts for {instance}")
+    occupied = active_names(engine, include_stopped=True)
+    proposed = f"sahaya-{re.sub(r'[^a-z0-9-]', '-', ROOT.name.lower())[:24].strip('-') or 'app'}"
+
+    def in_use(name):
+        # Resolving a home directory is unnecessary for Docker, and must
+        # not fail when the operator already supplied XDG_DATA_HOME.
+        if engine == "podman":
+            data_home = os.environ.get("XDG_DATA_HOME")
+            try:
+                data = (Path(data_home) if data_home else Path.home() / ".local/share") / name
+            except RuntimeError as error:
+                raise SetupError("Cannot determine the deployment account's home directory. Set XDG_DATA_HOME to a writable data directory and retry.") from error
+            diagnostics.event(f"Check data directory {data}")
+            try:
+                data.stat()
+            except FileNotFoundError:
+                pass
+            else:
+                return True
+        networks = ([f"{name}-{suffix}" for suffix in ("app", "inference", "render", "llm")] if engine == "podman"
+                    else [f"{name}_{suffix}" for suffix in ("default", "inference", "render")])
+        if automatic:
+            networks.append(f"{name}-llm-backend")
+            if engine == "docker":
+                networks.append(f"{name}-llm")
+        return (any(owns_name(existing, name) for existing in occupied)
+                or any(installer.output(engine, "network", "inspect", "--format", "{{.Name}}", network)
+                       for network in networks))
+    if automatic:
+        base = instance
+        suffix = 2
+        while in_use(instance):
+            instance = f"{base}-{suffix}"
+            suffix += 1
+        return instance
+    while in_use(instance):
+        if proposed == instance:
+            proposed = f"{proposed[:27]}-new"
+        instance = input(f"That deployment name, network or data directory already exists. Choose another [{proposed}]: ").strip() or proposed
+        if not INSTANCE_NAME.fullmatch(instance):
+            raise SetupError("Use a lowercase deployment name with letters, numbers and hyphens.")
+    return instance
+
+
+def configure_allocations(config, site, devices, instance, engine, fresh):
     edits = {}
     assigned = {}
     old_replicas = config["replicas"]
     selectable = authorized_devices(devices, config.get("gpu_pool"))
     pool = {item.uuid for item in selectable}
     staging = stack.is_staging(config)
-    gemma_t4 = stack.is_gemma_t4(config)
+    saved_gemma_t4 = stack.is_gemma_t4(config)
     capability_floor = 7.5 if staging else 9
     label = "Tyrone Qwen FP16" if staging else "Production Qwen FP8"
     production_available = any(not item.capability or float(item.capability) >= capability_floor for item in selectable)
     parents = {item.parent for item in devices.values() if item.parent}
-    gemma_candidates = [item for item in selectable if item.uuid not in parents
-                        and gemma_device_fits(item, config["gpu_memory_utilization"] if stack.is_gemma(config) else 0.90,
-                                              t4=gemma_t4)]
+    gemma_devices = [item for item in selectable if item.uuid not in parents]
+    production_gemma = any(not item.capability or float(item.capability) >= 8 for item in gemma_devices)
+    use_t4 = saved_gemma_t4 or (not production_gemma and any(item.capability == "7.5" for item in gemma_devices))
+    gemma_utilization = config["gpu_memory_utilization"] if stack.is_gemma(config) and not (
+        use_t4 and not saved_gemma_t4
+    ) else 0.90
+    gemma_candidates = [item for item in gemma_devices if gemma_device_fits(item, gemma_utilization, t4=use_t4)]
     default = {"gemma": "g", stack.GEMMA_PROFILE: "g", "external": "r"}.get(config.get("llm_backend"), "l")
     if site and site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" and config.get("llm_backend") != "gemma":
         default = "r"
-    if default == "l" and not production_available:
+    if default == "l" and (saved_gemma_t4 or not production_available):
         default = "g" if gemma_candidates else "r"
-    if gemma_t4:
-        print("\nAI model: Gemma 4 12B QAT + MTP on one Turing (SM75) GPU")
-        remote = "g"
-    else:
-        print("\nChoose your AI model")
-        print(f"  1. {label} — vLLM" + ("" if production_available else " (compatible assigned GPU required)"))
-        print("  2. Gemma 4 12B QAT + MTP — vLLM" + ("" if gemma_candidates else " (compatible assigned GPU required)"))
-        print("  3. Connect to an existing AI server")
-        choice = input(f"Choose 1, 2 or 3 [{dict(l=1, g=2, r=3)[default]}]: ").strip().lower()
-        remote = {"1": "l", "2": "g", "3": "r"}.get(choice, choice or default)
+    print("\nChoose your AI model")
+    print(f"  1. {label} — vLLM" + ("" if production_available else " (compatible assigned GPU required)"))
+    print("  2. Gemma 4 12B QAT + MTP — vLLM" + ("" if gemma_candidates else " (compatible assigned GPU required)"))
+    print("  3. Connect to an existing AI server")
+    choice = input(f"Choose 1, 2 or 3 [{dict(l=1, g=2, r=3)[default]}]: ").strip().lower()
+    remote = {"1": "l", "2": "g", "3": "r"}.get(choice, choice or default)
     if remote not in ("l", "g", "r"):
         raise SetupError("Select model option 1, 2 or 3.")
+    gemma_t4 = remote == "g" and use_t4
+    if fresh:
+        automatic = gemma_t4 and instance == "sahaya"
+        instance = available_instance(engine, "sahaya-tyrone-gemma-t4" if automatic else instance, automatic)
+    if gemma_t4 and instance == "sahaya":
+        raise SetupError("Use a fresh checkout for an isolated Tyrone Gemma T4 deployment.")
+    if saved_gemma_t4 and not gemma_t4:
+        config.update(profile="production", image=stack.PRODUCTION_IMAGE, pipeline_parallel=4)
     llm_devices = set()
     edits.update(SAHAYA_LOCAL_GEMMA="false", PODMAN_GEMMA_GPU_DEVICE="", GEMMA_GPU_DEVICE="")
     if remote == "r":
@@ -323,9 +377,13 @@ def configure_allocations(config, site, devices, instance, engine):
                     raise SetupError("Tyrone Gemma needs an authorized whole CDI GPU with compute capability 7.5 and enough free VRAM for both checkpoints.")
                 raise SetupError("Gemma QAT + MTP needs an authorized Ampere or newer CDI device with enough free memory for both checkpoints.")
             saved_count = len(old_replicas) if stack.is_gemma(config) else 6
-            limit = min(32, len(gemma_candidates))
-            count = 1 if gemma_t4 else number("Number of Gemma LLM instances", min(saved_count, limit), 1, limit)
-            if not stack.is_gemma(config):
+            limit = 1 if gemma_t4 else min(32, len(gemma_candidates))
+            count = number("Number of Gemma LLM instances", min(saved_count, limit), 1, limit)
+            if gemma_t4:
+                print("Using the patched SM75 runtime for Gemma.")
+                config.update(profile=stack.GEMMA_T4_PROFILE, image=stack.GEMMA_T4_IMAGE, gateway_bind="127.0.0.1",
+                              gpu_memory_utilization=gemma_utilization)
+            elif not stack.is_gemma(config):
                 config.update(profile=stack.GEMMA_PROFILE, image=stack.PRODUCTION_IMAGE, gpu_memory_utilization=0.90)
             config.pop("tensor_parallel", None)
             ordered = sorted(gemma_candidates, key=lambda item: item.uuid in config.get("reserved_devices", []))
@@ -395,9 +453,6 @@ def configure_allocations(config, site, devices, instance, engine):
             choices["r"] = "[r]emote"
         if allow_cpu:
             choices["c"] = "[c]pu"
-        if gemma_t4:
-            choices = {"r": "[r]emote", "s": "[s]kip"} if url_key else {"s": "[s]kip"}
-            default = ("r" if not site or site.get(url_key) else "s") if url_key else "s"
         choice = input(f"{role}: " + ", ".join(choices.values()) + f" [{default}]: ").strip().lower() or default
         if choice not in choices:
             raise SetupError(f"Invalid {role} deployment option.")
@@ -635,8 +690,8 @@ def validate_setup(config, site, devices, token, check_budget=True, running_role
             raise SetupError("The gateway credentials differ. Run setup --rotate-credentials.")
         if model != stack.model_name(config) or site.get("OPENAI_BASE_URL") != f"http://{instance}-llm-gateway:{config['gateway_port']}/v1":
             raise SetupError("The app endpoint does not match the configured local production gateway.")
-    if stack.is_gemma_t4(config) and any(site.get(key) != "false" for key in (*VOICE_MODES, "SAHAYA_WITH_VIDEO")):
-        raise SetupError("Tyrone Gemma T4 permits remote or skipped speech services and disables the local renderer.")
+    if stack.is_gemma_t4(config) and site.get("SAHAYA_WITH_VIDEO") != "false":
+        raise SetupError("The Tyrone Gemma T4 profile disables the local renderer.")
     if gemma:
         if (token != site.get("OPENAI_API_KEY") or not stack.TOKEN.fullmatch(token or "")
                 or model != assets.GEMMA_MODEL or site.get("OPENAI_BASE_URL") != "http://llama-gemma:8080/v1"
@@ -862,8 +917,6 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
             config["profile"] = "production"
     if stack.is_staging(config) and instance == "sahaya":
         raise SetupError("Use a separate staging instance name with --profile tyrone-t4.")
-    if stack.is_gemma_t4(config) and instance == "sahaya":
-        raise SetupError("Use a separate checkout and --instance name with --profile tyrone-gemma-t4.")
     if config.get("token_file") != "./gateway-token":
         raise SetupError("The existing token path uses manual configuration. See the administrator guide.")
     configure = reconfigure or replica_text is None or site_text is None
@@ -881,36 +934,6 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
         names |= active_names(previous_engine)
     running = any(owns_name(name, instance) for name in names)
     if site_text is None:
-        diagnostics.step(f"Check for container, network and data directory conflicts for {instance}")
-        occupied = active_names(engine, include_stopped=True)
-        proposed = f"sahaya-{re.sub(r'[^a-z0-9-]', '-', ROOT.name.lower())[:24].strip('-') or 'app'}"
-        def in_use(name):
-            # Resolving a home directory is unnecessary for Docker, and must
-            # not fail when the operator already supplied XDG_DATA_HOME.
-            if engine == "podman":
-                data_home = os.environ.get("XDG_DATA_HOME")
-                try:
-                    data = (Path(data_home) if data_home else Path.home() / ".local/share") / name
-                except RuntimeError as error:
-                    raise SetupError("Cannot determine the deployment account's home directory. Set XDG_DATA_HOME to a writable data directory and retry.") from error
-                diagnostics.event(f"Check data directory {data}")
-                try:
-                    data.stat()
-                except FileNotFoundError:
-                    pass
-                else:
-                    return True
-            networks = ([f"{name}-{suffix}" for suffix in ("app", "inference", "render", "llm")] if engine == "podman"
-                        else [f"{name}_{suffix}" for suffix in ("default", "inference", "render")])
-            return (any(owns_name(existing, name) for existing in occupied)
-                    or any(installer.output(engine, "network", "inspect", "--format", "{{.Name}}", network)
-                           for network in networks))
-        while in_use(instance):
-            if proposed == instance:
-                proposed = f"{proposed[:27]}-new"
-            instance = input(f"That deployment name, network or data directory already exists. Choose another [{proposed}]: ").strip() or proposed
-            if not INSTANCE_NAME.fullmatch(instance):
-                raise SetupError("Use a lowercase deployment name with letters, numbers and hyphens.")
         running = False
     if running and (configure or rotate):
         raise SetupError("This deployment has running services. Stop them before setup changes configuration.")
@@ -931,7 +954,7 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
             devices = device_list()
     edits = {}
     if configure:
-        edits = configure_allocations(config, site, devices, instance, engine)
+        edits = configure_allocations(config, site, devices, instance, engine, fresh=site_text is None)
         model_cache(site, config, edits)
         edits["OPENMAIC_ALLOWED_EMAIL_DOMAIN"] = email_domain(site.get("OPENMAIC_ALLOWED_EMAIL_DOMAIN", ""))
         edits["SAHAYA_DEPLOY_ENGINE"] = engine

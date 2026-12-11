@@ -60,8 +60,9 @@ case "$1" in info) echo 'true v2 runc';; ps) printf '%s' "${TEST_RUNNING:-}";; e
         cards, stats, cdi = [], [], []
         for index, uuid in enumerate(parents):
             cards.append(f"GPU {index}: NVIDIA H200 (UUID: {uuid})")
-            total, free = (15360, 14904) if capability == "7.5" else (81920, 79872)
-            stats.append(f"{uuid}, {total}, {free}, {capability}")
+            compute = capability if isinstance(capability, str) else capability[index]
+            total, free = (15360, 14904) if compute == "7.5" else (81920, 79872)
+            stats.append(f"{uuid}, {total}, {free}, {compute}")
             cdi.append(f"nvidia.com/gpu={index}" if aliases else f"nvidia.com/gpu={uuid}")
             if mig:
                 for slice_index in range(slots // 2):
@@ -357,21 +358,27 @@ esac
         self.assertEqual(self.read_settings()["OPENAI_BASE_URL"], "http://sahaya-llm-gateway:8000/v1")
         self.assertEqual(cli.assets.selected(self.read_settings(), config)[:2], ["gemma-mtp-target", "gemma-mtp-assistant"])
 
-    def test_gemma_t4_install_uses_one_authorized_device_and_remote_speech(self):
+    def test_guided_gemma_t4_keeps_native_context_and_chooses_an_unused_namespace(self):
         self.set_inventory(mig=False, capability="7.5")
-        answers = ["", "http://ming.example.test:8773", "", "http://qwen.example.test:8771", "", "",
+        self.fake("nvidia-ctk", "printf 'nvidia.com/gpu=1\n'\n")
+        answers = ["2", "1", "r", "http://ming.example.test:8773", "r", "http://qwen.example.test:8771", "s", "",
                    "example.edu", "y"]
-        output = self.execute(answers, "--instance", "tyrone-gemma-test", "--profile", "tyrone-gemma-t4",
-                              "--max-model-len", "8192", env={"NVIDIA_VISIBLE_DEVICES": "1"})
-        self.assertNotIn("Number of Gemma LLM instances", output)
+        output = self.execute([*answers, "n"], action="install", succeeds=False,
+                              running="sahaya-app\nsahaya-tyrone-gemma-t4-app\n")
+        self.assertIn("Model provisioning declined", output)
+        self.assertIn("Number of Gemma LLM instances [1]", output)
         self.assertNotIn("Pipeline parallel size", output)
         self.assertNotIn("device number", output)
+        self.assertNotIn("Choose another", output)
         config = json.loads(self.replicas.read_text())
         self.assertEqual(config["replicas"], [{"port": 8001, "devices": [device(101, "GPU")]}])
         self.assertEqual(config["image"], cli.stack.GEMMA_T4_IMAGE)
-        self.assertEqual(config["max_context"], 8192)
+        self.assertNotIn("max_context", config)
+        self.assertNotIn("--max-model-len", cli.stack.replica_args(config, config["replicas"][0]))
         self.assertNotIn("instance_counts", config)
         site = self.read_settings()
+        self.assertEqual(site["SAHAYA_INSTANCE"], "sahaya-tyrone-gemma-t4-2")
+        self.assertEqual(site["OPENAI_BASE_URL"], "http://sahaya-tyrone-gemma-t4-2-llm-gateway:18000/v1")
         self.assertEqual(site["MING3_TTS_BASE_URL"], "http://ming.example.test:8773")
         self.assertEqual(site["QWEN3_TTS_BASE_URL"], "http://qwen.example.test:8771")
         for key in (*cli.VOICE_MODES, "SAHAYA_WITH_VIDEO"):
@@ -379,13 +386,31 @@ esac
         self.assertEqual(cli.assets.selected(site, config), ["gemma-mtp-target", "gemma-mtp-assistant"])
         self.execute()
 
-    def test_gemma_t4_requires_a_separate_instance_and_sm75(self):
+    def test_explicit_t4_still_requires_sm75(self):
         self.set_inventory(mig=False)
-        self.assertIn("separate checkout", self.execute((), "--profile", "tyrone-gemma-t4", succeeds=False))
         self.assertIn("compute capability 7.5", self.execute(
-            (), "--profile", "tyrone-gemma-t4", "--instance", "tyrone-gemma-test", succeeds=False))
+            ("2",), "--profile", "tyrone-gemma-t4", succeeds=False))
+
+    def test_guided_gemma_prefers_production_on_a_mixed_host(self):
+        self.set_inventory(mig=False, capability=("7.5", "9.0"))
+        self.execute(["2", "1", "s", "s", "s", "", "example.edu", "y"])
+        config = json.loads(self.replicas.read_text())
+        self.assertEqual(config["profile"], cli.stack.GEMMA_PROFILE)
+        self.assertEqual(config["image"], cli.stack.PRODUCTION_IMAGE)
+        self.assertEqual(config["replicas"][0]["devices"], [device(101, "GPU")])
+        self.assertEqual(self.read_settings()["SAHAYA_INSTANCE"], "sahaya")
+
+    def test_guided_t4_keeps_manual_speech_device_and_cpu_choices(self):
         self.set_inventory(mig=False, capability="7.5")
-        self.assertIn("Ampere or newer", self.execute(("2",), succeeds=False))
+        answers = ["2", "1", "c", "1", "g", "1", "2", "y", "c", "1", "", "example.edu", "y"]
+        output = self.execute(answers, "--max-model-len", "auto")
+        self.assertIn("Ming: [g]pu, [s]kip, [r]emote, [c]pu", output)
+        self.assertIn("Qwen TTS: [g]pu, [s]kip, [r]emote", output)
+        self.assertIn("Resemble Enhance: [g]pu, [s]kip, [c]pu", output)
+        self.assertIn("Qwen TTS device number", output)
+        config = json.loads(self.replicas.read_text())
+        self.assertEqual(config["voice_instances"], {"ming": [None], "qwen": [device(101, "GPU")], "enhance": [None]})
+        self.assertEqual(config["max_context"], "auto")
 
     def test_apply_reallocates_surplus_gemma_gpu_and_preserves_credentials(self):
         self.set_inventory(slots=10)

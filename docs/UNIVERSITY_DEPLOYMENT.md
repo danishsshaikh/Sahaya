@@ -142,20 +142,18 @@ CUDA 12.9 runtime. Use the existing Ming and Qwen URLs that are reachable from b
 and the app container.
 
 ```bash
-git clone --branch fix/container-deployment https://github.com/danishsshaikh/Sahaya.git Sahaya-gemma-t4
-cd Sahaya-gemma-t4
-nvidia-smi --query-gpu=index,name,uuid,compute_cap,memory.free --format=csv
-printf 'Authorized T4 GPU UUID: '
-IFS= read -r t4_uuid
-NVIDIA_VISIBLE_DEVICES="$t4_uuid" deploy/sahaya install --engine podman \
-  --profile tyrone-gemma-t4 --instance sahaya-tyrone-gemma-t4 --max-model-len 8192
+deploy/sahaya install
 ```
 
-Select remote Ming and Qwen and enter their base URLs. Accept skip for Resemble Enhance.
+Select **Gemma 4 12B QAT + MTP** and enter **1**. Select remote Ming and Qwen and enter
+their base URLs. Select skip for Resemble Enhance.
 Choose an unused app port, enter the signup domain, and approve provisioning and startup.
-The installer selects one SM75 device and verifies inference through the loopback gateway.
+On a T4 host, the installer detects an eligible SM75 device, chooses a free staging name,
+and verifies inference through the loopback gateway. A host with eligible Ampere or newer
+devices uses the standard Gemma profile.
 The T4 profile is text-only, uses FP16 and `TRITON_ATTN`, and retains the pinned production
-Gemma checkpoints with four MTP draft tokens. The command sets an explicit smoke-test context.
+Gemma checkpoints with four MTP draft tokens. vLLM derives the context from the model.
+If the native context exceeds available KV cache, startup reports the memory shortfall.
 
 The separate T4 image adapts the shared-memory clamp from [vLLM PR #39018](https://github.com/vllm-project/vllm/pull/39018)
 after the final tile overrides in vLLM 0.28.0. The build checks the original source hash,
@@ -167,7 +165,8 @@ verify that MTP drafts are actually generated on this deployment.
 deploy/sahaya status
 deploy/sahaya verify
 replica_port=$(python3 -c 'import json; print(json.load(open("deploy/llm/replicas.json"))["replicas"][0]["port"])')
-podman exec sahaya-tyrone-gemma-t4-vllm-1 python3 -c \
+instance=$(sed -n 's/^SAHAYA_INSTANCE=//p' .env.site)
+podman exec "$instance-vllm-1" python3 -c \
   'import sys, urllib.request; print(urllib.request.urlopen("http://127.0.0.1:" + sys.argv[1] + "/metrics", timeout=5).read().decode())' \
   "$replica_port" | grep '^vllm:spec_decode_'
 ```
