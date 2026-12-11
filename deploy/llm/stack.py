@@ -521,12 +521,13 @@ def main():
         if args.action == "preflight":
             return
 
+        # A successful listing distinguishes an absent network from an engine error.
+        networks = set(run("network", "ls", "--format", "{{.Name}}", capture_output=True).stdout.splitlines())
         for name, internal in [(client_network, False), (backend_network, True)]:
-            launch = diagnostics.run if diagnostics else subprocess.run
-            inspection = launch([*engine, "network", "inspect", name], capture_output=True, text=True)
-            if inspection.returncode:
+            if name not in networks:
                 run("network", "create", *(["--internal"] if internal else []), name)
             else:
+                inspection = run("network", "inspect", name, capture_output=True)
                 settings = json.loads(inspection.stdout)[0]
                 if bool(settings.get("internal", settings.get("Internal"))) != internal:
                     raise ValueError(f"Network {name} has the wrong isolation setting")

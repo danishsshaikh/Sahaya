@@ -1,5 +1,6 @@
 import importlib.util
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -614,6 +615,69 @@ class Validation(unittest.TestCase):
             self.assertIn("operator-private-input", result.stdout)
             self.assertNotIn("operator-private-input", log.read_text())
             self.assertIn("Subprocess output omitted", log.read_text())
+
+    def test_llm_start_creates_missing_networks_with_diagnostics_enabled(self):
+        stack = cli.stack
+        gpu = device(1, "GPU")
+        config = json.loads((stack.ROOT / "replicas.example.json").read_text())
+        config.update(profile=stack.GEMMA_T4_PROFILE, image=stack.GEMMA_T4_IMAGE, pipeline_parallel=1,
+                      cache_dir=".", replicas=[{"port": 8001, "devices": [gpu]}])
+        devices = {gpu.lower(): stack.inventory.Device(gpu, "GPU", "0", aliases=[stack.inventory.PREFIX + gpu])}
+        client, backend = "tyrone-test-llm", "tyrone-test-llm-backend"
+        for failure in (None, "ls", "inspect", "create"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                replicas = root / "replicas.json"
+                replicas.write_text(json.dumps(config))
+                token = root / "gateway-token"
+                token.touch(mode=0o600)
+                token.write_text("x" * 64)
+                for snapshot in (stack.snapshot_path(config), stack.assistant_path()):
+                    checkpoint = root / snapshot / "model.safetensors"
+                    checkpoint.parent.mkdir(parents=True)
+                    checkpoint.touch()
+                log = root / "deployment.log"
+                log.touch(mode=0o600)
+                calls = []
+
+                def engine(command, **_options):
+                    args = command[1:]
+                    calls.append(args)
+                    if args[0] == "info":
+                        return subprocess.CompletedProcess(command, 0, "true v2 runc\n", "")
+                    if args[0] == "network":
+                        action = args[1]
+                        if action == failure:
+                            return subprocess.CompletedProcess(command, 125, "", "Error: permission denied\n")
+                        if action == "ls":
+                            names = client if failure == "inspect" else client + "-other"
+                            return subprocess.CompletedProcess(command, 0, names + "\n", "")
+                        if action == "inspect":
+                            return subprocess.CompletedProcess(command, 125, "", "Error: network not found\n")
+                    return subprocess.CompletedProcess(command, 0, "", "")
+
+                argv = ["stack.py", "start", "--instance", "tyrone-test", "--config", str(replicas)]
+                with (patch.object(sys, "argv", argv), patch.object(sys, "stderr", io.StringIO()),
+                      patch.dict(os.environ, {"SAHAYA_DIAGNOSTIC_LOG": str(log)}),
+                      patch.object(stack, "diagnostics", cli.diagnostics),
+                      patch.object(subprocess, "run", side_effect=engine),
+                      patch.object(stack.inventory, "discover", return_value=devices),
+                      patch.object(stack, "probe_replicas")):
+                    if failure:
+                        with self.assertRaises(SystemExit) as stopped:
+                            stack.main()
+                        self.assertEqual(stopped.exception.code, 1)
+                    else:
+                        stack.main()
+
+                created = [args for args in calls if args[:2] == ["network", "create"]]
+                if failure:
+                    self.assertEqual(created, [["network", "create", client]] if failure == "create" else [])
+                    self.assertFalse(any(args[0] == "run" for args in calls))
+                    self.assertIn(f"Exit 125: podman network {failure}", log.read_text())
+                else:
+                    self.assertEqual(created, [["network", "create", client], ["network", "create", "--internal", backend]])
+                    self.assertTrue(any(args[0] == "run" and "tyrone-test-llm-gateway" in args for args in calls))
 
     def test_runtime_fallback_tests_a_cached_image_without_a_network(self):
         def output(*command):

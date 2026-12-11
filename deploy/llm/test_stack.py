@@ -211,6 +211,8 @@ class StackValidation(unittest.TestCase):
             output = ""
             if args[0] == "ps":
                 output = "sahaya-vllm-1\nsahaya-vllm-2" if "replica" in args[-3] else "gateway-id"
+            elif args[:2] == ["network", "ls"]:
+                output = "sahaya-llm\nsahaya-llm-backend\n"
             elif args[:2] == ["network", "inspect"]:
                 output = json.dumps([{"Internal": args[-1].endswith("-backend")}])
             return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
@@ -238,6 +240,8 @@ class StackValidation(unittest.TestCase):
                 stack.main()
                 self.assertEqual(probe.call_args.args[3], [None])
         self.assertIn(["rm", "-f", "sahaya-vllm-2"], calls)
+        self.assertNotIn(["network", "create", "sahaya-llm"], calls)
+        self.assertNotIn(["network", "create", "--internal", "sahaya-llm-backend"], calls)
         self.assertFalse(any("sahaya-vllm-1" in command for command in calls))
         self.assertTrue(any("--name" in command and "sahaya-llm-gateway" in command for command in calls))
 
