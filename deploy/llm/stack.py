@@ -60,6 +60,14 @@ def is_gemma_t4(config):
     return config.get("profile") == GEMMA_T4_PROFILE
 
 
+def parent_mig_scope(config, engine):
+    if engine != "podman":
+        return set()
+    ming = {uuid for uuid in config.get("voice_instances", {}).get("ming", []) if uuid}
+    llm = {uuid for replica in config["replicas"] for uuid in replica["devices"]} if config.get("managed_llm", True) else set()
+    return ming ^ llm if config.get("profile") == GEMMA_PROFILE else ming - llm
+
+
 def model_name(config):
     return GEMMA_MODEL if is_gemma(config) else STAGING_MODEL if is_staging(config) else MODEL
 
@@ -292,20 +300,27 @@ def probe_report(output):
         print(json.dumps(info), flush=True)
 
 
-def allocation_args(devices, keep_groups, aliases=None):
+def allocation_args(devices, keep_groups, aliases=None, inventory_devices=None):
     aliases = aliases or {}
-    options = [f"--device={aliases.get(device, inventory.PREFIX + device)}" for device in devices]
+    options = []
+    for device in devices:
+        alias = aliases.get(device, inventory.PREFIX + device)
+        options.append(f"--device={alias}")
+        if inventory_devices is not None:
+            # The isolated slice is the only CUDA device. Keep vLLM's default
+            # ordinal handling because its NVML path resolves masks to GPU indices.
+            options.extend(inventory.parent_mig_args(inventory_devices[device.lower()], alias, mask=False))
     if keep_groups:
         options += ["--group-add", "keep-groups"]
     return options
 
 
-def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
+def probe_replicas(run, engine, image, replicas, config, weights, keep_groups, inventory_devices=None):
     for index, replica in enumerate(replicas, 1):
         if replica is None:
             continue
         ranks = len(replica["devices"])
-        gpu_args = allocation_args(replica["devices"], keep_groups, config.get("cdi_devices"))
+        gpu_args = allocation_args(replica["devices"], keep_groups, config.get("cdi_devices"), inventory_devices)
         probe = "sahaya-vllm-probe-" + secrets.token_hex(6)
         print(json.dumps({"replica": index, "check": "cuda_nccl_pp", "ranks": ranks}), flush=True)
         try:
@@ -327,6 +342,8 @@ def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
             if isinstance(stdout, bytes):
                 stdout = stdout.decode(errors="replace")
             probe_report(stdout)
+            if any(arg.startswith("--env=SAHAYA_MIG_BINDING=") for arg in gpu_args):
+                raise ValueError(f"LLM instance {index} parent CDI preflight failed for {replica['devices'][0]}. Check that the runtime grants CUDA access to that slice alone. See the deployment log.") from None
             category = "timeout" if isinstance(error, subprocess.TimeoutExpired) else classify_failure(
                 stdout + (error.stderr or "")
             )
@@ -502,7 +519,8 @@ def main():
         devices = inventory.discover(run=diagnostics.run) if diagnostics else inventory.discover()
         allocated = [device for replica in replicas for device in replica["devices"]]
         allocated.extend(config.get("reserved_devices", []))
-        inventory.validate_allocations(devices, set(allocated), config.get("cdi_devices", {}))
+        inventory.validate_allocations(devices, set(allocated), config.get("cdi_devices", {}),
+                                       parent_mig_scope(config, args.engine))
         starting = replicas
         replace_gateway = True
         if reconciling:
@@ -517,7 +535,7 @@ def main():
             starting = [None if f"{namespace}-vllm-{index}" in keep else member
                         for index, member in enumerate(replicas, 1)]
             replace_gateway = (prior_replicas != replicas or gateway_name not in labelled(gateway_label, running=True))
-        probe_replicas(run, engine, config["image"], starting, config, weights, args.keep_groups)
+        probe_replicas(run, engine, config["image"], starting, config, weights, args.keep_groups, devices)
         if args.action == "preflight":
             return
 
@@ -542,7 +560,7 @@ def main():
                     "--health-cmd", health,
                     "--health-interval", "10s", "--health-timeout", "5s", "--health-start-period", "360s",
                     "--network", backend_network, "--shm-size=4g",
-                    *allocation_args(replica["devices"], args.keep_groups, config.get("cdi_devices")), *weights,
+                    *allocation_args(replica["devices"], args.keep_groups, config.get("cdi_devices"), devices), *weights,
                     "--volume", f"{namespace}-vllm-cache-{index}:/root/.cache/vllm",
                     "-e", "VLLM_CACHE_ROOT=/root/.cache/vllm",
                     "-e", "VLLM_API_KEY", config["image"], *replica_args(config, replica),

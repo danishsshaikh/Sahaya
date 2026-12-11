@@ -21,7 +21,10 @@ case "${1:-}" in
   compose) exit 1 ;;
   network) [[ ${2:-} != exists || ${SAHAYA_TEST_NETWORK_EXISTS:-${SAHAYA_TEST_EXISTING:-false}} == true ]] ;;
   container) [[ ${2:-} != exists || ${SAHAYA_TEST_EXISTING:-false} == true ]] ;;
-  run) if [[ "$*" == *'--entrypoint nvidia-smi'* ]]; then printf '%s\n' "${SAHAYA_TEST_GPU_OUTPUT:-}"; fi ;;
+  run)
+    if [[ "$*" == *'--entrypoint nvidia-smi'* ]]; then printf '%s\n' "${SAHAYA_TEST_GPU_OUTPUT:-}"; fi
+    if [[ "$*" == *'--verify-ming-mig'* && ${SAHAYA_TEST_MIG_UNSAFE:-false} == true ]]; then exit 125; fi
+    ;;
   ps) printf '%s\n' "${SAHAYA_TEST_RUNNING_NAMES:-}" ;;
   unshare) shift; exec "$@" ;;
   *) exit 0 ;;
@@ -177,6 +180,43 @@ SAHAYA_TEST_RUNNING_NAMES=$'sahaya-ming3-tts-2\nsahaya-qwen3-tts-2\nother-qwen3-
 grep -Fxq 'stop --ignore sahaya-ming3-tts-2' "$SAHAYA_TEST_TRACE"
 grep -Fxq 'stop --ignore sahaya-qwen3-tts-2' "$SAHAYA_TEST_TRACE"
 ! grep -Fq 'stop --ignore other-qwen3-tts-2' "$SAHAYA_TEST_TRACE"
+
+ming_a=MIG-12345678-0000-0000-0000-000000000001
+ming_b=MIG-12345678-0000-0000-0000-000000000002
+cp "$TEST_DIR/full.env" "$TEST_DIR/parent-ming.env"
+cat >>"$TEST_DIR/parent-ming.env" <<ENV
+SAHAYA_LOCAL_QWEN=false
+SAHAYA_MING_COUNT=2
+MING3_GPU_DEVICES=$ming_a,$ming_b
+PODMAN_MING_GPU_DEVICE=nvidia.com/gpu=0
+PODMAN_MING_GPU_DEVICES=nvidia.com/gpu=0,nvidia.com/gpu=0
+PODMAN_MING_PARENT_MIG_UUIDS=$ming_a,$ming_b
+ENV
+cat >"$TEST_DIR/bin/mig-binding" <<'EOF'
+#!/usr/bin/env bash
+case "$3:$4" in
+  *0001:nvidia.com/gpu=0) minors=42:43 ;;
+  *0002:nvidia.com/gpu=0) minors=44:45 ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' "--device=/dev/nvidia-caps/nvidia-cap${minors%:*}" "--device=/dev/nvidia-caps/nvidia-cap${minors#*:}" \
+  "--cap-drop=MKNOD" "--env=CUDA_VISIBLE_DEVICES=$3" "--env=SAHAYA_MIG_BINDING=8:$minors"
+EOF
+chmod +x "$TEST_DIR/bin/mig-binding"
+: >"$SAHAYA_TEST_TRACE"
+if SAHAYA_DEPLOY_PYTHON="$TEST_DIR/bin/mig-binding" SAHAYA_TEST_MIG_UNSAFE=true \
+  launcher tts parent-ming start >"$TEST_DIR/error" 2>&1; then
+  printf '%s\n' 'Expected parent CDI isolation failure to stop Ming startup.' >&2
+  exit 1
+fi
+grep -Fq 'Ming 1 parent CDI preflight failed' "$TEST_DIR/error"
+if grep -q '^run --detach ' "$SAHAYA_TEST_TRACE"; then exit 1; fi
+: >"$SAHAYA_TEST_TRACE"
+SAHAYA_DEPLOY_PYTHON="$TEST_DIR/bin/mig-binding" launcher tts parent-ming start >/dev/null
+grep -Eq "^run --rm .*--env=CUDA_VISIBLE_DEVICES=$ming_a .*--verify-ming-mig $ming_a$" "$SAHAYA_TEST_TRACE"
+grep -Eq "^run --rm .*--env=CUDA_VISIBLE_DEVICES=$ming_b .*--verify-ming-mig $ming_b$" "$SAHAYA_TEST_TRACE"
+grep -Eq "^run --detach .*--name sahaya-ming3-tts .*--device nvidia.com/gpu=0 .*--env=CUDA_VISIBLE_DEVICES=$ming_a " "$SAHAYA_TEST_TRACE"
+grep -Eq "^run --detach .*--name sahaya-ming3-tts-2 .*--device nvidia.com/gpu=0 .*--env=CUDA_VISIBLE_DEVICES=$ming_b " "$SAHAYA_TEST_TRACE"
 
 : >"$SAHAYA_TEST_TRACE"
 launcher basic basic start >/dev/null

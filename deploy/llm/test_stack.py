@@ -3,13 +3,15 @@ import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
 from fnmatch import fnmatchcase
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import acceptance
@@ -274,6 +276,82 @@ class StackValidation(unittest.TestCase):
                                   f"nvidia.com/gpu={parent}\nnvidia.com/gpu={child}")
         with self.assertRaisesRegex(ValueError, "parent"):
             inventory.validate_allocations(records, [parent, child], {})
+
+    def test_parent_mig_uses_nvml_minor_and_requires_exclusive_readable_capabilities(self):
+        def assign(value):
+            def query(_device, output):
+                output._obj.value = value
+                return 0
+            return query
+
+        nvml = SimpleNamespace(nvmlDeviceGetHandleByUUID=assign(1), nvmlDeviceGetMinorNumber=assign(8),
+                               nvmlDeviceGetGpuInstanceId=assign(4), nvmlDeviceGetComputeInstanceId=assign(0))
+        minors = {"gpu8/gi4/access": 42, "gpu8/gi4/ci0/access": 43, "gpu8/gi4/ci1/access": 44}
+
+        def info(path):
+            return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(19, int(path.name.removeprefix("nvidia-cap"))))
+
+        with (patch.object(Path, "lstat", autospec=True, side_effect=info), patch.object(os, "access", return_value=True),
+              patch.object(os, "listdir", return_value=["ci0", "access"]) as layout):
+            self.assertEqual(inventory.mig_binding(nvml, None, device(8, "GPU"), minors), (8, 42, 43))
+            layout.assert_called_once_with(inventory.MIG_CAPABILITIES / "gpu8/mig/gi4")
+            layout.return_value = ["ci0", "ci1", "access"]
+            self.assertIsNone(inventory.mig_binding(nvml, None, device(8, "GPU"), minors))
+        with (patch.object(Path, "lstat", autospec=True, side_effect=info), patch.object(os, "access", return_value=False),
+              patch.object(os, "listdir", return_value=["ci0", "access"])):
+            self.assertIsNone(inventory.mig_binding(nvml, None, device(8, "GPU"), minors))
+
+    def test_parent_cdi_preflight_uses_slice_specific_launch_arguments(self):
+        parent = device(1, "GPU")
+        child = device(2)
+        alias = "nvidia.com/gpu=0"
+        records = inventory.parse(f"GPU 0: H200 (UUID: {parent})\n  MIG 1g.18gb Device 0: (UUID: {child})", alias)
+        records[child.lower()].mig_binding = (8, 42, 43)
+        self.config.update(profile=stack.GEMMA_PROFILE, pipeline_parallel=1, cdi_devices={child: alias})
+        self.config["replicas"][0]["devices"] = [child]
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": child, "NVIDIA_VISIBLE_DEVICES": child}):
+            inventory.validate_allocations(records, [child], {child: alias}, stack.parent_mig_scope(self.config, "podman"))
+        self.assertFalse(stack.parent_mig_scope(self.config, "docker"))
+        launch_args = stack.allocation_args([child], False, self.config["cdi_devices"], records)
+        self.assertEqual(launch_args, [f"--device={alias}", "--device=/dev/nvidia-caps/nvidia-cap42",
+                                      "--device=/dev/nvidia-caps/nvidia-cap43", "--cap-drop=MKNOD",
+                                      "--unsetenv=CUDA_VISIBLE_DEVICES", "--env=SAHAYA_MIG_BINDING=8:42:43"])
+        failure = subprocess.CalledProcessError(125, ["podman"], stderr="fixture denied")
+        run = Mock(side_effect=failure)
+        with patch.object(subprocess, "run"), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "parent CDI preflight failed"):
+                probe_replicas(run, ["podman"], self.config["image"], validate(self.config), self.config, [], False, records)
+        for arg in launch_args:
+            self.assertIn(arg, run.call_args.args)
+
+    def test_parent_mig_probe_rejects_sibling_nodes_and_checks_exact_cuda_uuid(self):
+        gpu_probe = {"__name__": "fixture"}
+        with patch.dict(sys.modules, {"torch": Mock(), "torch.distributed": Mock()}):
+            source = stack.ROOT / "gpu-probe.py"
+            exec(compile(source.read_text(), str(source), "exec"), gpu_probe)
+        cuda = Mock(return_value=(13000, ["expected"]))
+        gpu_probe["cuda_devices"] = cuda
+        gpu_probe["torch"].tensor.return_value.sum.return_value.item.return_value = 42
+        nodes = {"nvidia8": (195, 8), "nvidia-cap42": (19, 42), "nvidia-cap43": (19, 43),
+                 "nvidia-cap44": (19, 44)}
+
+        def info(path):
+            if path.name not in nodes:
+                raise FileNotFoundError(path)
+            return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(*nodes[path.name]))
+
+        mounts = "25 24 0:18 / /dev rw - tmpfs tmpfs rw\n"
+        paths = [("/dev/nvidia-caps", [], ["nvidia-cap42", "nvidia-cap43"])]
+        with (patch.dict(os.environ, {"SAHAYA_MIG_BINDING": "8:42:43"}),
+              patch.object(Path, "read_text", return_value=mounts), patch.object(Path, "lstat", autospec=True, side_effect=info),
+              patch.object(Path, "exists", return_value=False), patch.object(os, "walk", return_value=paths)):
+            self.assertEqual(gpu_probe["verify_parent_mig"](["expected"]), (13000, ["expected"]))
+            with self.assertRaisesRegex(RuntimeError, "CUDA enumerated"):
+                gpu_probe["verify_parent_mig"](["wrong"])
+            paths[0][2].append("nvidia-cap44")
+            with self.assertRaisesRegex(RuntimeError, "additional NVIDIA device"):
+                gpu_probe["verify_parent_mig"](["expected"])
+        self.assertEqual(cuda.call_count, 2)
 
     def test_proxy_checks_health_and_forwards_only_supported_routes(self):
         cfg = proxy_config(validate(self.config), 8000)

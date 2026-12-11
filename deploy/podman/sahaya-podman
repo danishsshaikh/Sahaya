@@ -104,16 +104,24 @@ gpu_check() {
   fi
   "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR"
   load_podman_options
-  local image device label label_device
+  verify_parent_ming_gpus
+  local image device label label_device index
+  local checks=()
+  if needs_gemma; then checks+=("Gemma:$(env_value PODMAN_GEMMA_GPU_DEVICE)"); fi
+  if needs_ming && [[ $(env_value MING3_TTS_DEVICE cuda:0) != cpu ]]; then
+    for ((index=1; index <= $(env_value SAHAYA_MING_COUNT 1); index++)); do
+      if [[ -z ${MING_MIG_ARGS[$index]:-} ]]; then
+        checks+=("Ming $index:$(voice_setting PODMAN_MING_GPU_DEVICES "$index" "$(env_value PODMAN_MING_GPU_DEVICE)")")
+      fi
+    done
+  fi
+  if needs_qwen; then checks+=("Qwen:$(env_value PODMAN_QWEN_GPU_DEVICE)"); fi
+  if ((${#checks[@]} == 0)); then return; fi
   image=$(env_value NVIDIA_CUDA_PROBE_IMAGE docker.io/nvidia/cuda:12.4.1-base-ubuntu22.04)
   if ! podman image exists "$image"; then
     printf 'Probe image is not local: %s\nPull it explicitly, review it, then retry: podman pull %s\n' "$image" "$image" >&2
     exit 1
   fi
-  local checks=()
-  if needs_gemma; then checks+=("Gemma:$(env_value PODMAN_GEMMA_GPU_DEVICE)"); fi
-  if needs_ming && [[ $(env_value MING3_TTS_DEVICE cuda:0) != cpu ]]; then checks+=("Ming:$(env_value PODMAN_MING_GPU_DEVICE)"); fi
-  if needs_qwen; then checks+=("Qwen:$(env_value PODMAN_QWEN_GPU_DEVICE)"); fi
   for label_device in "${checks[@]}"; do
     label=${label_device%%:*}
     device=${label_device#*:}
@@ -222,12 +230,51 @@ voice_setting() {
   printf '%s' "${values[$2-1]:-}"
 }
 
+ming_parent_mig() {
+  [[ -n "$1" && ",$(env_value PODMAN_MING_PARENT_MIG_UUIDS)," == *",$1,"* ]]
+}
+
+ming_gpu_args() {
+  local index=$1 uuid device option
+  uuid=$(voice_setting MING3_GPU_DEVICES "$index" "$(env_value MING3_GPU_DEVICE)")
+  device=$(voice_setting PODMAN_MING_GPU_DEVICES "$index" "$(env_value PODMAN_MING_GPU_DEVICE)")
+  gpu_args "$device"
+  if [[ -n ${MING_MIG_ARGS[$index]:-} ]]; then
+    while IFS= read -r option; do GPU_ARGS+=("$option"); done <<<"${MING_MIG_ARGS[$index]}"
+  elif [[ "$uuid" == MIG-* && ( "$device" == nvidia.com/gpu=GPU-* || "$device" =~ ^nvidia\.com/gpu=(gpu)?[0-9]+$ ) ]]; then
+    printf 'Ming %s needs a verified MIG binding for parent CDI %s. Run deploy/sahaya setup.\n' "$index" "$device" >&2
+    return 1
+  fi
+}
+
+verify_parent_ming_gpus() {
+  MING_MIG_ARGS=()
+  if ! needs_ming || [[ $(env_value MING3_TTS_DEVICE cuda:0) == cpu || -z $(env_value PODMAN_MING_PARENT_MIG_UUIDS) ]]; then return; fi
+  local index uuid device
+  local command=(podman)
+  if [[ -n "$PODMAN_OCI_RUNTIME" ]]; then command+=(--runtime "$PODMAN_OCI_RUNTIME"); fi
+  for ((index=1; index <= $(env_value SAHAYA_MING_COUNT 1); index++)); do
+    uuid=$(voice_setting MING3_GPU_DEVICES "$index" "$(env_value MING3_GPU_DEVICE)")
+    if ! ming_parent_mig "$uuid"; then continue; fi
+    device=$(voice_setting PODMAN_MING_GPU_DEVICES "$index" "$(env_value PODMAN_MING_GPU_DEVICE)")
+    if ! MING_MIG_ARGS[$index]=$("${SAHAYA_DEPLOY_PYTHON:-python3}" -B "$ROOT_DIR/deploy/llm/inventory.py" "$uuid" "$device"); then
+      printf 'Cannot resolve authorized MIG device %s through parent CDI %s.\n' "$uuid" "$device" >&2
+      return 1
+    fi
+    ming_gpu_args "$index"
+    if ! timeout 25 "${command[@]}" run --rm -i --pull=never --network none "${GPU_ARGS[@]}" \
+      --entrypoint python3 "$MING_IMAGE" - --verify-ming-mig "$uuid" <"$ROOT_DIR/deploy/llm/gpu-probe.py"; then
+      printf 'Ming %s parent CDI preflight failed for %s. Check CUDA access and ensure the container exposes only its assigned MIG slice.\n' "$index" "$uuid" >&2
+      return 1
+    fi
+  done
+}
+
 run_ming() {
-  local model device placement index=${1:-1} name storage=:z embeddings=/app/data/voice-cloning/.ming3-speaker-embeddings
+  local model placement index=${1:-1} name storage=:z embeddings=/app/data/voice-cloning/.ming3-speaker-embeddings
   name=$(voice_suffix ming3-tts "$index")
   placement=$(env_value MING3_TTS_DEVICE cuda:0)
   model=$(resolve_path "$(env_value MING3_TTS_MODEL_DIR "$ROOT_DIR/.models/ming3-tts")")
-  device=$(voice_setting PODMAN_MING_GPU_DEVICES "$index" "$(env_value PODMAN_MING_GPU_DEVICE)")
   if (( $(env_value SAHAYA_MING_COUNT 1) > 1 )); then
     storage=:ro,z
     embeddings=/tmp/ming-embeddings
@@ -237,7 +284,7 @@ run_ming() {
   if [[ "$placement" == cpu ]]; then
     cpu_env=(--env NVIDIA_VISIBLE_DEVICES=void --env "OMP_NUM_THREADS=$(env_value SAHAYA_VOICE_CPU_THREADS 6)")
   else
-    gpu_args "$device"
+    ming_gpu_args "$index"
   fi
   podman_with_runtime run --detach --pull=never --name "$INSTANCE-$name" --replace --restart=unless-stopped \
     --network "$INFERENCE_NETWORK" --network-alias "$name" \
@@ -424,6 +471,7 @@ verify_selected_gpus() {
   fi
   if needs_ming && [[ $(env_value MING3_TTS_DEVICE cuda:0) != cpu ]]; then
     for ((index=1; index <= $(env_value SAHAYA_MING_COUNT 1); index++)); do
+      if [[ -n ${MING_MIG_ARGS[$index]:-} ]]; then continue; fi
       probe_selected_gpu "Ming $index" "$(voice_setting PODMAN_MING_GPU_DEVICES "$index" "$(env_value PODMAN_MING_GPU_DEVICE)")" \
         "$(voice_setting MING3_GPU_DEVICES "$index" "$(env_value MING3_GPU_DEVICE)")" "$MING_IMAGE"
     done
@@ -448,6 +496,7 @@ start_stack() {
   if [[ "$COMMAND" == models-start ]]; then scope+=(--models-only); fi
   "$ROOT_DIR/scripts/deployment-preflight.sh" --runtime podman --mode "$MODE" --env-file "$ENV_FILE" --data-dir "$DATA_DIR" ${scope[@]+"${scope[@]}"}
   load_podman_options
+  verify_parent_ming_gpus
   if [[ ${SAHAYA_RESUME_RUNNING:-false} == true ]]; then verify_selected_gpus; fi
   # Podman's :U mount owns the app and database directories after the first run.
   (umask 077; mkdir -p "$DATA_DIR/app" "$DATA_DIR/cache/huggingface" "$DATA_DIR/postgres")

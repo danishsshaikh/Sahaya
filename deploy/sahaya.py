@@ -73,7 +73,9 @@ def device_list(show=False, required=False):
         print("Select only devices assigned to you. Container access is checked at startup.")
         for index, device in enumerate(devices.values(), 1):
             memory = f"{device.free}/{device.total} MiB free/total" if device.free is not None else "VRAM unknown"
-            names = ", ".join(device.aliases) or "no matching CDI name"
+            names = ", ".join(device.aliases)
+            if not names:
+                names = f"parent CDI {device.parent_alias}" if device.parent_alias else "no matching CDI name"
             parent = f" parent={device.parent}" if device.parent else ""
             print(f"  {index:2}. {device.description} {device.uuid}{parent} {names}, {memory}, {device.access}")
     return devices
@@ -90,13 +92,13 @@ def number(prompt, default, low, high, cast=int):
         print(f"Enter a value from {low} to {high}.")
 
 
-def authorized_devices(devices, saved_pool):
+def authorized_devices(devices, saved_pool, parent_mig=False):
     visible = os.environ.get("NVIDIA_VISIBLE_DEVICES", "all")
     allowed = {selector.strip().lower() for selector in visible.split(",")}
     saved = None if saved_pool is None else {uuid.lower() for uuid in saved_pool}
     return [
         item for item in devices.values()
-        if item.aliases and item.access != "denied by NVML"
+        if inventory.launch_aliases(item, parent_mig) and item.access != "denied by NVML"
         and (saved is None or item.uuid.lower() in saved)
         and (visible.strip().lower() == "all" or item.uuid.lower() in allowed or item.index in allowed)
     ]
@@ -119,16 +121,19 @@ def allocate_llm(groups, previous, count, ranks):
     return placements
 
 
-def choose_device(devices, role, previous, assigned, rank=False, siblings=(), capability_floor=9, pool=None):
+def choose_device(devices, role, previous, assigned, rank=False, siblings=(), capability_floor=9, pool=None,
+                  parent_mig=False):
     eligible = {}
     for index, device in enumerate(devices.values(), 1):
-        if device.aliases and device.access != "denied by NVML" and (pool is None or device.uuid in pool):
+        if (inventory.launch_aliases(device, parent_mig) and device.access != "denied by NVML"
+                and (pool is None or device.uuid in pool)):
             eligible[str(index)] = device
     if not eligible:
         raise SetupError("No selectable CDI devices. Inspect NVIDIA driver, access and nvidia-ctk cdi list, or use an independent endpoint.")
     blocked = set(item.uuid for item in siblings)
     options = [index for index, item in eligible.items()
                if item.uuid not in blocked and (not rank or item.uuid not in assigned)
+               and (item.aliases or item.uuid not in assigned)
                and not any(other.parent == item.uuid or item.parent == other.uuid for other in assigned.values())
                and (not rank or not siblings or bool(item.parent) == bool(siblings[0].parent))
                and (not rank or not item.capability or float(item.capability) >= capability_floor)]
@@ -139,7 +144,8 @@ def choose_device(devices, role, previous, assigned, rank=False, siblings=(), ca
     for index in options:
         item = eligible[index]
         memory = f", {item.free}/{item.total} MiB free/total" if item.free is not None else ""
-        print(f"  {index}. {item.description} ({item.uuid}, {item.aliases[0]}{memory})")
+        alias = inventory.launch_aliases(item, parent_mig)[0]
+        print(f"  {index}. {item.description} ({item.uuid}, {alias}{memory})")
     while True:
         remaining = ", ".join(free) if free else "none"
         answer = input(f"{role} device number [{default or 'select'}] (unallocated: {remaining}, q to cancel): ").strip()
@@ -148,6 +154,9 @@ def choose_device(devices, role, previous, assigned, rank=False, siblings=(), ca
         device = eligible.get(answer or default)
         if not device:
             print("Select a numbered device from the authorized resource pool with a CDI name and user access.")
+            continue
+        if not device.aliases and device.uuid in assigned:
+            print("Each worker using parent CDI needs a separate MIG slice.")
             continue
         if rank and device.capability and float(device.capability) < capability_floor:
             print(f"This profile requires CUDA compute capability {capability_floor} or newer.")
@@ -240,6 +249,10 @@ def voice_environment(config, site, devices):
         result.update({podman: next(iter(aliases), ""), docker: next(iter(uuids), ""),
                        podman + "S": ",".join(aliases), docker + "S": ",".join(uuids),
                        f"SAHAYA_{key.upper()}_COUNT": str(len(members))})
+        if key == "ming":
+            parent_uuids = [uuid for uuid, alias in zip(uuids, aliases) if alias == devices[uuid.lower()].parent_alias]
+            if parent_uuids or "PODMAN_MING_PARENT_MIG_UUIDS" in site:
+                result["PODMAN_MING_PARENT_MIG_UUIDS"] = ",".join(parent_uuids)
         if index < 2:
             base = VOICE_NAMES[index]
             result[f"SAHAYA_{key.upper()}_ENDPOINTS"] = ",".join(
@@ -325,13 +338,14 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
     old_replicas = config["replicas"]
     selectable = authorized_devices(devices, config.get("gpu_pool"))
     pool = {item.uuid for item in selectable}
+    mig_selectable = authorized_devices(devices, config.get("gpu_pool"), parent_mig=engine == "podman")
     staging = stack.is_staging(config)
     saved_gemma_t4 = stack.is_gemma_t4(config)
     capability_floor = 7.5 if staging else 9
     label = "Tyrone Qwen FP16" if staging else "Production Qwen FP8"
     production_available = any(not item.capability or float(item.capability) >= capability_floor for item in selectable)
     parents = {item.parent for item in devices.values() if item.parent}
-    gemma_devices = [item for item in selectable if item.uuid not in parents]
+    gemma_devices = [item for item in mig_selectable if item.uuid not in parents]
     production_gemma = any(not item.capability or float(item.capability) >= 8 for item in gemma_devices)
     use_t4 = saved_gemma_t4 or (not production_gemma and any(item.capability == "7.5" for item in gemma_devices))
     gemma_utilization = config["gpu_memory_utilization"] if stack.is_gemma(config) and not (
@@ -375,7 +389,7 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
             if not gemma_candidates:
                 if gemma_t4:
                     raise SetupError("Tyrone Gemma needs an authorized whole CDI GPU with compute capability 7.5 and enough free VRAM for both checkpoints.")
-                raise SetupError("Gemma QAT + MTP needs an authorized Ampere or newer CDI device with enough free memory for both checkpoints.")
+                raise SetupError("Gemma QAT + MTP needs an authorized Ampere or newer device with enough free memory for both checkpoints. Parent CDI needs per-slice NVML telemetry and readable capability nodes for a GPU instance with a single compute instance.")
             saved_count = len(old_replicas) if stack.is_gemma(config) else 6
             limit = 1 if gemma_t4 else min(32, len(gemma_candidates))
             count = number("Number of Gemma LLM instances", min(saved_count, limit), 1, limit)
@@ -438,12 +452,13 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
         config["profile"] = "production"
     services, estimates, plan = {}, {}, {}
     for index, (role, podman, docker) in enumerate(TTS_DEVICES):
+        role_pool = {item.uuid for item in mig_selectable if item.uuid not in parents} if index == 0 else pool
         local = VOICE_MODES[index]
         key = VOICE_KEYS[index]
         url_key = ("MING3_TTS_BASE_URL", "QWEN3_TTS_BASE_URL", None)[index]
         allow_cpu = index in (0, 2)
         device_key = "MING3_TTS_DEVICE" if index == 0 else "RESEMBLE_ENHANCE_DEVICE"
-        default = "g" if pool else "c" if allow_cpu else "s"
+        default = "g" if role_pool else "c" if allow_cpu else "s"
         if site.get(local) == "false":
             default = "r" if url_key and site.get(url_key) else "s"
         elif allow_cpu and site.get(device_key) == "cpu":
@@ -456,7 +471,7 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
         choice = input(f"{role}: " + ", ".join(choices.values()) + f" [{default}]: ").strip().lower() or default
         if choice not in choices:
             raise SetupError(f"Invalid {role} deployment option.")
-        if choice == "g" and not pool:
+        if choice == "g" and not role_pool:
             raise SetupError(f"{role} needs an authorized GPU. Choose CPU, remote or skip where offered.")
         edits[local] = "true" if choice in ("g", "c") else "false"
         edits[podman] = edits[docker] = ""
@@ -477,7 +492,7 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
         for member in range(count):
             name = voice_role(role, member)
             device = choose_device(devices, name, previous[member] if member < len(previous) else None,
-                                   assigned, siblings=chosen, pool=pool)
+                                   assigned, siblings=chosen, pool=role_pool, parent_mig=index == 0 and engine == "podman")
             if index < 2 and device.capability and float(device.capability) < 8:
                 if index != 1 or float(device.capability) < 7.5 or (instance == "sahaya" and remote != "g"):
                     raise SetupError(f"{role}'s local BF16 runtime requires Ampere-class or newer. Choose CPU where offered or a remote endpoint.")
@@ -489,7 +504,7 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
             services[name] = device.uuid
             assigned[device.uuid] = device
         plan[key] = [device.uuid for device in chosen]
-        edits[podman], edits[docker] = chosen[0].aliases[0], chosen[0].uuid
+        edits[podman], edits[docker] = inventory.launch_aliases(chosen[0], engine == "podman")[0], chosen[0].uuid
     sharing = {uuid for uuid in services.values() if uuid in llm_devices or list(services.values()).count(uuid) > 1}
     for uuid in sorted(sharing):
         roles = [role for role, device in services.items() if device == uuid]
@@ -504,7 +519,8 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
             estimates[role] = number(f"Estimated peak {role} VRAM (MiB)", config.get("service_memory_mib", {}).get(role, suggested),
                                      1, item.total)
     config.update(voice_instances=plan, reserved_devices=list(dict.fromkeys(services.values())), shared_devices=sorted(sharing),
-                  service_memory_mib=estimates, cdi_devices={uuid: item.aliases[0] for uuid, item in assigned.items()})
+                  service_memory_mib=estimates, cdi_devices={uuid: inventory.launch_aliases(item, engine == "podman")[0]
+                                                             for uuid, item in assigned.items()})
     if stack.is_gemma(config) and not gemma_t4:
         config["instance_counts"] = {"gemma": len(config["replicas"]), **{key: len(value) for key, value in plan.items()}}
     else:
@@ -549,9 +565,10 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
         members = plan[VOICE_KEYS[index]]
         mode = "remote" if edits.get(("MING3_TTS_BASE_URL", "QWEN3_TTS_BASE_URL", "")[index]) else "skipped"
         print(f"  {role}: {', '.join(member or 'CPU' for member in members) if members else mode}")
-    overlapped = {item.uuid for item in selectable if item.uuid not in assigned
+    reported_pool = {item.uuid for item in mig_selectable}
+    overlapped = {item.uuid for item in mig_selectable if item.uuid not in assigned
                   and any(item.parent == used.uuid or used.parent == item.uuid for used in assigned.values())}
-    print(f"  Unallocated pool devices: {', '.join(sorted(pool - assigned.keys() - overlapped)) or 'none'}")
+    print(f"  Unallocated pool devices: {', '.join(sorted(reported_pool - assigned.keys() - overlapped)) or 'none'}")
     if overlapped:
         print(f"  Unavailable due to whole-GPU/MIG overlap: {', '.join(sorted(overlapped))}")
     print("GPU capacity estimates do not guarantee model or concurrent workload fit.")
@@ -682,6 +699,7 @@ def validate_setup(config, site, devices, token, check_budget=True, running_role
     if site.get("SAHAYA_LLM_MODE") != "gateway" or not model or site.get("DEFAULT_MODEL") != f"openai:{model}":
         raise SetupError("The gateway model configuration is invalid.")
     local = config.get("managed_llm", True)
+    parent_mig = stack.parent_mig_scope(config, site.get("SAHAYA_DEPLOY_ENGINE", "podman"))
     gemma = config.get("llm_backend") == "gemma"
     instance = site.get("SAHAYA_INSTANCE", "sahaya")
     if local:
@@ -722,7 +740,7 @@ def validate_setup(config, site, devices, token, check_budget=True, running_role
             if uuid is None:
                 continue
             alias = config.get("cdi_devices", {}).get(uuid, site.get(podman))
-            inventory.require_selected(devices, uuid, alias)
+            inventory.require_selected(devices, uuid, alias, index == 0 and uuid in parent_mig)
             name = voice_role(role, member)
             budgets.setdefault(uuid, []).append((name, config.get("service_memory_mib", {}).get(name, 0)))
             allocated.add(uuid)
@@ -731,7 +749,7 @@ def validate_setup(config, site, devices, token, check_budget=True, running_role
     combined = llm | allocated
     if "gpu_pool" in config and not combined <= set(config["gpu_pool"]):
         raise SetupError("An instance is assigned outside the selected GPU resource pool. Run setup --reconfigure.")
-    inventory.validate_allocations(devices, combined, configured_aliases(config, site))
+    inventory.validate_allocations(devices, combined, configured_aliases(config, site), parent_mig)
     if local and check_budget:
         for index, replica in enumerate(config["replicas"], 1):
             cards = [devices.get(uuid.lower()) for uuid in replica["devices"]]
@@ -942,7 +960,8 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
               (config.get("managed_llm", True) or config.get("gemma_device") or config.get("reserved_devices")) else {})
     if not configure:
         try:
-            inventory.validate_allocations(devices, configured_devices(config), configured_aliases(config, site))
+            inventory.validate_allocations(devices, configured_devices(config), configured_aliases(config, site),
+                                           stack.parent_mig_scope(config, engine))
         except inventory.InventoryError as error:
             diagnostics.failure(error)
             if running:
@@ -1306,7 +1325,7 @@ def start_apps(app, engine, site):
     secret_values = [value for name, value in site.items() if re.search(r"KEY|SECRET|TOKEN|PASSWORD", name)]
     installer.logged("Starting the selected services", *app, *(("start",) if engine == "podman" else (
         "up", "--wait", "--wait-timeout", "600", "--no-build")),
-        env={**os.environ, "SAHAYA_RESUME_RUNNING": "true"}, secrets=secret_values)
+        env={**os.environ, "SAHAYA_RESUME_RUNNING": "true", "SAHAYA_DEPLOY_PYTHON": sys.executable}, secrets=secret_values)
 
 
 def verify_enhancement(site, config, engine, app):
@@ -1434,18 +1453,19 @@ def scale_plan(config, site, devices):
     replicas = config["replicas"][:counts["gemma"]]
     occupied = {uuid for member in replicas for uuid in member["devices"]}
     occupied.update(uuid for assignments in voices.values() for uuid in assignments if uuid is not None)
-    eligible = {item.uuid: item for item in authorized_devices(devices, config.get("gpu_pool"))}
+    podman = site.get("SAHAYA_DEPLOY_ENGINE", "podman") == "podman"
+    eligible = {item.uuid: item for item in authorized_devices(devices, config.get("gpu_pool"), parent_mig=podman)}
     if not occupied <= eligible.keys():
         raise SetupError("A retained GPU is no longer authorized or visible. Check its CDI allocation before applying counts.")
     parents = {item.parent for item in devices.values() if item.parent}
     released = configured_devices(config) - occupied
     candidates = sorted(eligible.values(), key=lambda item: item.uuid not in released)
 
-    def take(role, fits):
+    def take(role, fits, parent_mig=False):
         for item in candidates:
             if (item.uuid in occupied or item.uuid in parents or item.parent in occupied
                     or any(eligible[uuid].parent == item.uuid for uuid in occupied)
-                    or not fits(item)):
+                    or not inventory.launch_aliases(item, parent_mig) or not fits(item)):
                 continue
             occupied.add(item.uuid)
             return item.uuid
@@ -1454,7 +1474,7 @@ def scale_plan(config, site, devices):
     ports = {config["gateway_port"], *(member["port"] for member in replicas)}
     while len(replicas) < counts["gemma"]:
         uuid = take("Gemma QAT + MTP", lambda item: gemma_device_fits(
-            item, config["gpu_memory_utilization"], releasing=item.uuid in released))
+            item, config["gpu_memory_utilization"], releasing=item.uuid in released), parent_mig=podman)
         port = next(port for port in range(8001, 65536) if port not in ports)
         ports.add(port)
         replicas.append({"port": port, "devices": [uuid]})
@@ -1474,7 +1494,7 @@ def scale_plan(config, site, devices):
                 voices[key].append(take(key, lambda item: (
                     (not item.capability or float(item.capability) >= minimum)
                     and (item.free is None or item.free > 0 or item.uuid in released)
-                )))
+                ), parent_mig=podman and key == "ming"))
         edits[mode] = str(bool(voices[key])).lower()
     reserved = [uuid for assignments in voices.values() for uuid in assignments if uuid is not None]
     all_assignments = [member["devices"][0] for member in replicas] + reserved
@@ -1482,8 +1502,10 @@ def scale_plan(config, site, devices):
     aliases = configured_aliases(config, site)
     updated = {**config, "replicas": replicas, "voice_instances": voices,
                "reserved_devices": list(dict.fromkeys(reserved)), "shared_devices": sharing,
-               "cdi_devices": {uuid: aliases[uuid] if aliases.get(uuid) in eligible[uuid].aliases else eligible[uuid].aliases[0]
-                               for uuid in sorted(occupied)}}
+               "cdi_devices": {uuid: inventory.launch_aliases(eligible[uuid], podman)[0] for uuid in sorted(occupied)}}
+    for uuid in occupied:
+        if aliases.get(uuid) in inventory.launch_aliases(eligible[uuid], podman):
+            updated["cdi_devices"][uuid] = aliases[uuid]
     edits.update(voice_environment(updated, site, devices))
     return updated, edits
 

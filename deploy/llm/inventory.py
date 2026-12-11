@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field
+import os
+from pathlib import Path
 import re
+import stat
 import subprocess
+import sys
 
 PREFIX = "nvidia.com/gpu="
 UUID = re.compile(r"(?:MIG|GPU)-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
@@ -14,6 +18,9 @@ class InventoryError(ValueError):
 
 GPU_LINE = re.compile(r"^GPU (\d+): (.+?) \(UUID: ([^)]+)\)")
 MIG_LINE = re.compile(r"^\s+MIG (.+?) Device (\d+): \(UUID: ([^)]+)\)")
+MIG_MINORS = Path("/proc/driver/nvidia-caps/mig-minors")
+MIG_CAPABILITIES = Path("/proc/driver/nvidia/capabilities")
+CAPS = Path("/dev/nvidia-caps")
 
 
 @dataclass
@@ -27,6 +34,8 @@ class Device:
     free: int | None = None
     capability: str | None = None
     access: str = "unverified"
+    parent_alias: str | None = None
+    mig_binding: tuple[int, int, int] | None = None
 
 
 def parse(smi, cdi):
@@ -48,11 +57,55 @@ def parse(smi, cdi):
     for device in devices.values():
         typed = ("mig" if device.parent else "gpu") + device.index
         device.aliases = [PREFIX + item for item in (device.uuid, device.index, typed) if PREFIX + item in names]
+        if device.parent and not device.aliases:
+            parent = devices[device.parent.lower()]
+            if parent.aliases:
+                device.parent_alias = parent.aliases[0]
     return devices
 
 
 class Memory(ctypes.Structure):
     _fields_ = [(name, ctypes.c_ulonglong) for name in ("total", "free", "used")]
+
+
+def mig_minors():
+    try:
+        lines = MIG_MINORS.read_text().splitlines()
+    except OSError:
+        return {}
+    return {fields[0]: int(fields[1]) for fields in map(str.split, lines)
+            if len(fields) == 2 and fields[0].startswith("gpu") and fields[1].isdecimal()}
+
+
+def mig_binding(nvml, handle, parent_uuid, minors):
+    parent = ctypes.c_void_p()
+    gpu, gi, ci = (ctypes.c_uint() for _ in range(3))
+    if (nvml.nvmlDeviceGetHandleByUUID(parent_uuid.encode(), ctypes.byref(parent))
+            or nvml.nvmlDeviceGetMinorNumber(parent, ctypes.byref(gpu))
+            or nvml.nvmlDeviceGetGpuInstanceId(handle, ctypes.byref(gi))
+            or nvml.nvmlDeviceGetComputeInstanceId(handle, ctypes.byref(ci))):
+        return None
+    prefix = f"gpu{gpu.value}/gi{gi.value}"
+    selected = (minors.get(f"{prefix}/access"), minors.get(f"{prefix}/ci{ci.value}/access"))
+    if None in selected or selected[0] == selected[1]:
+        return None
+    # mig-minors lists possible minors. The live GI directory lists active CIs.
+    # Multiple CIs in one GI share memory, even with separate capability nodes.
+    try:
+        members = os.listdir(MIG_CAPABILITIES / f"gpu{gpu.value}/mig/gi{gi.value}")
+    except OSError:
+        return None
+    if {name for name in members if re.fullmatch(r"ci\d+", name)} != {f"ci{ci.value}"}:
+        return None
+    for minor in selected:
+        node = CAPS / f"nvidia-cap{minor}"
+        try:
+            info = node.lstat()
+        except OSError:
+            return None
+        if not stat.S_ISCHR(info.st_mode) or os.minor(info.st_rdev) != minor or not os.access(node, os.R_OK):
+            return None
+    return (gpu.value, *selected)
 
 
 def annotate_nvml(devices):
@@ -63,6 +116,7 @@ def annotate_nvml(devices):
     if nvml.nvmlInit_v2():
         return
     try:
+        minors = mig_minors() if any(item.parent_alias for item in devices.values()) else {}
         for item in devices.values():
             handle = ctypes.c_void_p()
             result = nvml.nvmlDeviceGetHandleByUUID(item.uuid.encode(), ctypes.byref(handle))
@@ -75,6 +129,8 @@ def annotate_nvml(devices):
             if result == 0:
                 item.total, item.free = memory.total >> 20, memory.free >> 20
                 item.access = "NVML readable; container access unverified"
+                if item.parent_alias and minors:
+                    item.mig_binding = mig_binding(nvml, handle, item.parent, minors)
             elif result == 4:
                 item.access = "denied by NVML"
             major, minor = ctypes.c_int(), ctypes.c_int()
@@ -117,18 +173,63 @@ def discover(run=subprocess.run):
     return devices
 
 
-def require_selected(devices, uuid, alias):
+def parent_mig_allowed(device):
+    nvidia = os.environ.get("NVIDIA_VISIBLE_DEVICES", "all").strip().lower()
+    cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+    explicitly_visible = {value.strip() for value in nvidia.split(",")}
+    return ((nvidia == "all" or device.uuid.lower() in explicitly_visible or device.index in explicitly_visible)
+            and (cuda is None or device.uuid.lower() in {value.strip().lower() for value in cuda.split(",")}))
+
+
+def launch_aliases(device, parent_mig=False):
+    if (not device.aliases and parent_mig and device.parent_alias and device.mig_binding
+            and parent_mig_allowed(device)):
+        return [device.parent_alias]
+    return device.aliases
+
+
+def require_selected(devices, uuid, alias, parent_mig=False):
     device = devices.get(uuid.lower())
-    if not device or alias not in device.aliases:
-        raise InventoryError(f"Allocated device {uuid} no longer matches CDI name {alias}. Check CDI and rerun setup.")
-    if device.access == "denied by NVML":
+    if device and device.access == "denied by NVML":
         raise InventoryError(f"The deployment user lacks access to {uuid}. Ask the host administrator to verify the allocation.")
+    if device and parent_mig and alias == device.parent_alias and not launch_aliases(device, True):
+        raise InventoryError(f"Parent CDI {alias} cannot use {uuid}. Check the authorized MIG UUID, per-slice NVML telemetry and readable capability nodes for a GPU instance with a single compute instance.")
+    if not device or alias not in launch_aliases(device, parent_mig):
+        raise InventoryError(f"Allocated device {uuid} no longer matches CDI name {alias}. Check CDI and rerun setup.")
     return device
 
 
-def validate_allocations(devices, allocated, aliases):
+def validate_allocations(devices, allocated, aliases, parent_mig=()):
     identities = {uuid.lower() for uuid in allocated}
+    mig_groups = {}
     for uuid in allocated:
-        device = require_selected(devices, uuid, aliases.get(uuid, PREFIX + uuid))
+        alias = aliases.get(uuid, PREFIX + uuid)
+        device = require_selected(devices, uuid, alias, uuid in parent_mig)
         if device.parent and device.parent.lower() in identities:
             raise InventoryError("A MIG assignment overlaps an allocated whole parent GPU")
+        if alias == device.parent_alias:
+            gi = device.mig_binding[1]
+            if gi in mig_groups:
+                raise InventoryError(f"MIG devices {mig_groups[gi]} and {uuid} share GPU instance memory")
+            mig_groups[gi] = uuid
+
+
+def parent_mig_args(device, alias, mask=True):
+    if alias != device.parent_alias:
+        return []
+    gpu, gi, ci = device.mig_binding
+    cuda = f"--env=CUDA_VISIBLE_DEVICES={device.uuid}" if mask else "--unsetenv=CUDA_VISIBLE_DEVICES"
+    return [f"--device={CAPS}/nvidia-cap{minor}" for minor in (gi, ci)] + [
+        "--cap-drop=MKNOD", cuda, f"--env=SAHAYA_MIG_BINDING={gpu}:{gi}:{ci}",
+    ]
+
+
+if __name__ == "__main__":
+    uuid, alias = sys.argv[1:]
+    try:
+        args = parent_mig_args(require_selected(discover(), uuid, alias, parent_mig=True), alias)
+        if not args:
+            raise InventoryError(f"{uuid} is no longer mapped through the configured parent CDI entry")
+        print(*args, sep="\n")
+    except InventoryError as error:
+        sys.exit(str(error))

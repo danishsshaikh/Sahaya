@@ -520,6 +520,39 @@ esac
 
 
 class Validation(unittest.TestCase):
+    def test_guided_parent_cdi_places_four_gemma_and_two_ming_on_distinct_slices(self):
+        parent = device(100, "GPU")
+        alias = "nvidia.com/gpu=0"
+        children = [device(index) for index in range(1, 8)]
+        devices = cli.inventory.parse("\n".join([f"GPU 0: H200 (UUID: {parent})", *(
+            f"  MIG 1g.18gb Device {index}: (UUID: {uuid})" for index, uuid in enumerate(children)
+        )]), alias)
+        devices[parent.lower()].total = 145000
+        for index, uuid in enumerate(children):
+            item = devices[uuid.lower()]
+            item.total = item.free = 5000 if index == 0 else 18000
+            item.capability = "9.0"
+            item.mig_binding = (8, 30 + 2 * index, 31 + 2 * index)
+        config = json.loads((cli.stack.ROOT / "replicas.example.json").read_text())
+        # Select GPU Ming manually, including the smaller slice skipped by Gemma.
+        answers = ["2", "4", "g", "2", "2", "7", "s", "s", ""]
+        with (patch("builtins.input", side_effect=answers), patch.object(cli.installer, "busy_ports", return_value=[]),
+              patch.dict(os.environ, {"NVIDIA_VISIBLE_DEVICES": ",".join(children), "CUDA_VISIBLE_DEVICES": ",".join(children)}),
+              patch.object(sys, "stdout", io.StringIO())):
+            site = cli.configure_allocations(config, {}, devices, "sahaya", "podman", fresh=False)
+            token = "x" * 64
+            site.update(OPENMAIC_ALLOWED_EMAIL_DOMAIN="example.edu", OPENMAIC_SESSION_SIGNING_SECRET=token,
+                        OPENAI_API_KEY=token, SAHAYA_DEPLOY_ENGINE="podman")
+            cli.validate_setup(config, site, devices, token)
+        self.assertEqual([replica["devices"] for replica in config["replicas"]], [[uuid] for uuid in children[1:5]])
+        self.assertEqual(config["voice_instances"]["ming"], [children[0], children[5]])
+        self.assertEqual(config["cdi_devices"], dict.fromkeys(children[:6], alias))
+        self.assertEqual(site["PODMAN_MING_PARENT_MIG_UUIDS"], f"{children[0]},{children[5]}")
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": children[1]}):
+            self.assertFalse(cli.inventory.launch_aliases(devices[children[5].lower()], parent_mig=True))
+        with self.assertRaisesRegex(ValueError, "no longer matches CDI"):
+            cli.inventory.require_selected(devices, children[1], alias)
+
     def test_gpu_discovery_respects_saved_scope_and_access(self):
         uuids = [device(n, "GPU") for n in range(4)]
         devices = {

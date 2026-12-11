@@ -138,6 +138,9 @@ fi
 if [[ "$QUADLET" == true && "$RUNTIME" != podman ]]; then
   fail 'Quadlet requires the Podman runtime.'
 fi
+if [[ "$QUADLET" == true && -n $(env_value PODMAN_MING_PARENT_MIG_UUIDS) ]]; then
+  fail 'Ming assignments through a parent CDI entry require the guided Podman launcher and its MIG isolation checks.'
+fi
 
 case "$RUNTIME" in
   podman)
@@ -165,6 +168,9 @@ case "$RUNTIME" in
       fi
       IFS='|' read -r cgroups rootless oci_runtime controllers <<<"$host_info"
       ok "Podman reports OCI runtime $oci_runtime (rootless: $rootless)."
+      if [[ -n $(env_value PODMAN_MING_PARENT_MIG_UUIDS) && ( "$rootless" != true || "$cgroups" != v2 ) ]]; then
+        fail 'Ming assignments through a parent CDI entry require rootless Podman with cgroup v2.'
+      fi
       if [[ ( "$MODE" != basic || $(env_value SAHAYA_WITH_ENHANCEMENT) == true ) && $(env_value PODMAN_KEEP_GROUPS) == true && "${oci_runtime##*/}" != crun ]]; then
         fail 'PODMAN_KEEP_GROUPS=true requires crun. Confirm the configured runtime and host-approved device access.'
       fi

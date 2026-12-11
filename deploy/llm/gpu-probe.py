@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import stat
 import sys
 from uuid import UUID
 
@@ -25,6 +26,42 @@ def cuda_devices():
             raise RuntimeError(f"Cannot identify CUDA device {rank}")
         identities.append(str(UUID(bytes=bytes(uuid))))
     return driver_version.value, identities
+
+
+def verify_parent_mig(expected):
+    gpu, gi, ci = map(int, os.environ["SAHAYA_MIG_BINDING"].split(":"))
+    caps = Path("/dev/nvidia-caps")
+
+    def device_number(path):
+        info = path.lstat()
+        if not stat.S_ISCHR(info.st_mode):
+            raise RuntimeError(f"Parent CDI exposed an unexpected device at {path}")
+        return info.st_rdev
+
+    if any(line.split()[4] == str(caps) for line in Path("/proc/self/mountinfo").read_text().splitlines()):
+        raise RuntimeError("Parent CDI exposes the entire NVIDIA capability directory")
+    cap_numbers = {device_number(caps / f"nvidia-cap{minor}") for minor in (gi, ci)}
+    if len(cap_numbers) != 2 or {os.minor(number) for number in cap_numbers} != {gi, ci}:
+        raise RuntimeError("Parent CDI exposed incorrect MIG capability devices")
+    parent = device_number(Path(f"/dev/nvidia{gpu}"))
+    gpu_numbers = {parent}
+    for path in (Path("/dev/nvidiactl"), Path("/dev/nvidia-modeset")):
+        if path.exists():
+            gpu_numbers.add(device_number(path))
+    majors = {os.major(number) for number in cap_numbers | {parent}}
+    for directory, _, files in os.walk("/dev"):
+        for name in files:
+            path = Path(directory) / name
+            info = path.lstat()
+            if (stat.S_ISCHR(info.st_mode) and os.major(info.st_rdev) in majors
+                    and info.st_rdev not in cap_numbers | gpu_numbers):
+                raise RuntimeError(f"Parent CDI exposes an additional NVIDIA device at {path}")
+    driver, visible = cuda_devices()
+    if visible != expected:
+        raise RuntimeError(f"Parent CDI CUDA enumerated {visible}, expected exactly {expected}")
+    if torch.tensor([19, 23], device="cuda:0").sum().item() != 42:
+        raise RuntimeError("Parent CDI CUDA computation failed")
+    return driver, visible
 
 
 def check_architecture(snapshot, pp, context, staging, assistant=None, gemma_t4=False):
@@ -64,8 +101,8 @@ def main():
     assistant = next(iter(assistants), None)
     staging = profile == "tyrone-t4"
     gemma_t4 = profile == "tyrone-gemma-t4"
-    cuda, visible = cuda_devices()
     expected = [device.split("-", 1)[1].lower() for device in requested]
+    cuda, visible = verify_parent_mig(expected) if os.environ.get("SAHAYA_MIG_BINDING") else cuda_devices()
     if len(visible) != world or set(visible) != set(expected):
         raise RuntimeError(f"CUDA enumerated {visible}, expected exactly {expected}")
 
@@ -132,4 +169,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--verify-ming-mig"]:
+        verify_parent_mig([sys.argv[2].removeprefix("MIG-").lower()])
+        free, total = torch.cuda.mem_get_info(0)
+        print(f"Verified Ming CUDA access to {sys.argv[2]} ({free // 2**20}/{total // 2**20} MiB free).")
+    else:
+        main()
