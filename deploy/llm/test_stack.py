@@ -2,6 +2,7 @@ import copy
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from fnmatch import fnmatchcase
 from pathlib import Path
 import subprocess
 import sys
@@ -120,6 +121,23 @@ class StackValidation(unittest.TestCase):
         self.assertIn(stack.GEMMA_T4_IMAGE, cmd)
         self.assertIn(str(stack.ROOT / "Dockerfile.gemma-t4"), cmd)
         self.assertNotIn(stack.PRODUCTION_IMAGE, cmd)
+        self.assertEqual(cmd[-1], str(stack.ROOT))
+
+    def test_t4_build_context_includes_dockerfile_and_patch_inputs(self):
+        context = stack.ROOT
+        dockerfile = context / "Dockerfile.gemma-t4"
+        sources = [source for line in dockerfile.read_text().splitlines()
+                   if line.startswith("COPY ") for source in line.split()[1:-1]]
+        self.assertIn("turing_patch.py", sources)
+        rules = [line.strip() for line in (context / ".dockerignore").read_text().splitlines()
+                 if line.strip() and not line.startswith("#")]
+        for name in [dockerfile.name, *sources]:
+            with self.subTest(name=name):
+                self.assertTrue((context / name).is_file())
+                # The last matching .dockerignore rule controls inclusion.
+                matches = [rule for rule in rules if fnmatchcase(name, rule.removeprefix("!"))]
+                self.assertTrue(not matches or matches[-1].startswith("!"),
+                                f"{name} is excluded from the build context by {matches[-1:]}")
 
     def test_turing_backport_is_limited_to_sm75_large_half_precision_tiles(self):
         from hashlib import sha256

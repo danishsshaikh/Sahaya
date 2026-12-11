@@ -1,2 +1,4 @@
 *
 !Dockerfile
+!Dockerfile.gemma-t4
+!turing_patch.py
