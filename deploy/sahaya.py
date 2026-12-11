@@ -81,22 +81,15 @@ def device_list(show=False, required=False):
     return devices
 
 
-# def number(prompt, default, low, high, cast=int):
-#     while True:
-#         try:
-#             value = cast(input(f"{prompt} [{default}]: ").strip() or default)
-#             if low <= value <= high:
-#                 return value
-#         except ValueError:
-#             pass
-#         print(f"Enter a value from {low} to {high}.")
-
 def number(prompt, default, low, high, cast=int):
     while True:
         try:
-            return cast(input(f"{prompt} [{default}]: ").strip() or default)
+            value = cast(input(f"{prompt} [{default}]: ").strip() or default)
+            if low <= value <= high:
+                return value
         except ValueError:
-            print("Enter a valid number.")
+            pass
+        print(f"Enter a value from {low} to {high}.")
 
 
 def authorized_devices(devices, saved_pool, parent_mig=False):
@@ -113,6 +106,9 @@ def authorized_devices(devices, saved_pool, parent_mig=False):
 
 def allocate_llm(groups, previous, count, ranks):
     available = [{item.uuid: item for item in group} for group in groups]
+    capacity = sum(len(group) // ranks for group in available)
+    if count > capacity:
+        raise SetupError(f"Only {capacity} LLM instances can be placed with {ranks} devices per instance. Requested {count}.")
     placements = [[] for _ in range(count)]
     # Keep saved instances on their devices when the complete layout is still eligible.
     for index, member in enumerate(previous[:count]):
@@ -359,6 +355,9 @@ def configure_allocations(config, site, devices, instance, engine, fresh):
         use_t4 and not saved_gemma_t4
     ) else 0.90
     gemma_candidates = [item for item in gemma_devices if gemma_device_fits(item, gemma_utilization, t4=use_t4)]
+    diagnostics.event(f"Gemma device selection: {sum(item.parent is not None for item in devices.values())} MIG slices discovered, "
+                      f"{sum(item.parent is not None for item in gemma_devices)} eligible before VRAM checks, "
+                      f"{sum(item.parent is not None for item in gemma_candidates)} eligible after VRAM checks.")
     default = {"gemma": "g", stack.GEMMA_PROFILE: "g", "external": "r"}.get(config.get("llm_backend"), "l")
     if site and site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" and config.get("llm_backend") != "gemma":
         default = "r"

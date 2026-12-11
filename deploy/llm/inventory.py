@@ -17,7 +17,7 @@ class InventoryError(ValueError):
 
 
 GPU_LINE = re.compile(r"^GPU (\d+): (.+?) \(UUID: ([^)]+)\)")
-MIG_LINE = re.compile(r"^\s+MIG (.+?) Device (\d+): \(UUID: ([^)]+)\)")
+MIG_LINE = re.compile(r"^\s+MIG\s+(.+?)\s+Device\s+(\d+):\s+\(UUID:\s+([^)]+)\)")
 MIG_MINORS = Path("/proc/driver/nvidia-caps/mig-minors")
 MIG_CAPABILITIES = Path("/proc/driver/nvidia/capabilities")
 CAPS = Path("/dev/nvidia-caps")

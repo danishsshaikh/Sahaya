@@ -521,29 +521,45 @@ esac
 
 class Validation(unittest.TestCase):
     def test_guided_parent_cdi_places_four_gemma_and_two_ming_on_distinct_slices(self):
-        parent = device(100, "GPU")
+        parents = [device(100, "GPU"), device(101, "GPU")]
         alias = "nvidia.com/gpu=0"
         children = [device(index) for index in range(1, 8)]
-        devices = cli.inventory.parse("\n".join([f"GPU 0: H200 (UUID: {parent})", *(
-            f"  MIG 1g.18gb Device {index}: (UUID: {uuid})" for index, uuid in enumerate(children)
-        )]), alias)
-        devices[parent.lower()].total = 145000
-        for index, uuid in enumerate(children):
-            item = devices[uuid.lower()]
-            item.total = item.free = 5000 if index == 0 else 18000
-            item.capability = "9.0"
-            item.mig_binding = (8, 30 + 2 * index, 31 + 2 * index)
+        smi = []
+        for gpu, parent in enumerate(parents):
+            smi.append(f"GPU {gpu}: NVIDIA H200 (UUID: {parent})")
+            smi.extend(f"  MIG {'1g.18gb':<13}Device {index:2d}: (UUID: {device(gpu * 7 + index + 1)})"
+                       for index in range(7))
+        stats = "\n".join(f"{parent}, 145000, 145000, 9.0" for parent in parents)
+
+        def run(command, **_options):
+            output = {"-L": "\n".join(smi), "cdi": f"{alias}\nnvidia.com/gpu=1"}.get(command[1], stats)
+            return subprocess.CompletedProcess(command, 0, stdout=output)
+
+        def annotate(devices):
+            for item in devices.values():
+                if item.parent == parents[0]:
+                    index = int(item.index.split(":")[1])
+                    item.total = item.free = 5000 if index == 0 else 18000
+                    item.mig_binding = (8, 30 + 2 * index, 31 + 2 * index)
+                elif item.parent == parents[1]:
+                    item.access = "denied by NVML"
+
         config = json.loads((cli.stack.ROOT / "replicas.example.json").read_text())
         # Select GPU Ming manually, including the smaller slice skipped by Gemma.
-        answers = ["2", "4", "g", "2", "2", "7", "s", "s", ""]
+        answers = ["2", "7", "4", "g", "2", "2", "7", "s", "s", ""]
         with (patch("builtins.input", side_effect=answers), patch.object(cli.installer, "busy_ports", return_value=[]),
-              patch.dict(os.environ, {"NVIDIA_VISIBLE_DEVICES": ",".join(children), "CUDA_VISIBLE_DEVICES": ",".join(children)}),
-              patch.object(sys, "stdout", io.StringIO())):
+              patch.dict(os.environ, {"NVIDIA_VISIBLE_DEVICES": "all"}, clear=True),
+              patch.object(cli.inventory, "annotate_nvml", side_effect=annotate),
+              patch.object(sys, "stdout", io.StringIO()) as output):
+            devices = cli.inventory.discover(run=run)
             site = cli.configure_allocations(config, {}, devices, "sahaya", "podman", fresh=False)
             token = "x" * 64
             site.update(OPENMAIC_ALLOWED_EMAIL_DOMAIN="example.edu", OPENMAIC_SESSION_SIGNING_SECRET=token,
                         OPENAI_API_KEY=token, SAHAYA_DEPLOY_ENGINE="podman")
             cli.validate_setup(config, site, devices, token)
+        self.assertIn("Enter a value from 1 to 6.", output.getvalue())
+        self.assertEqual(len(devices), 16)
+        self.assertEqual(devices[children[0].lower()].description, "MIG 1g.18gb")
         self.assertEqual([replica["devices"] for replica in config["replicas"]], [[uuid] for uuid in children[1:5]])
         self.assertEqual(config["voice_instances"]["ming"], [children[0], children[5]])
         self.assertEqual(config["cdi_devices"], dict.fromkeys(children[:6], alias))
@@ -570,6 +586,16 @@ class Validation(unittest.TestCase):
         previous = [{"devices": [gpus[3].uuid, gpus[1].uuid]}]
         self.assertEqual(cli.allocate_llm((gpus, []), previous, 2, 2),
                          [[gpus[3], gpus[1]], [gpus[0], gpus[2]]])
+
+    def test_numeric_prompt_keeps_hardware_bounds(self):
+        with patch("builtins.input", side_effect=["4", "2"]), patch.object(sys, "stdout", io.StringIO()) as output:
+            self.assertEqual(cli.number("Number of Gemma LLM instances", 1, 1, 2), 2)
+        self.assertIn("Enter a value from 1 to 2.", output.getvalue())
+
+    def test_auto_placement_reports_insufficient_unique_devices(self):
+        gpus = [cli.inventory.Device(device(n, "GPU"), "H200", str(n)) for n in range(2)]
+        with self.assertRaisesRegex(cli.SetupError, "Only 2 LLM instances can be placed"):
+            cli.allocate_llm((gpus,), [], 4, 1)
 
     def test_compose_renders_isolated_workers_with_assigned_gpus(self):
         if cli.installer.version("docker", "compose", "version", "--short") < (2, 24, 4):
