@@ -81,15 +81,22 @@ def device_list(show=False, required=False):
     return devices
 
 
+# def number(prompt, default, low, high, cast=int):
+#     while True:
+#         try:
+#             value = cast(input(f"{prompt} [{default}]: ").strip() or default)
+#             if low <= value <= high:
+#                 return value
+#         except ValueError:
+#             pass
+#         print(f"Enter a value from {low} to {high}.")
+
 def number(prompt, default, low, high, cast=int):
     while True:
         try:
-            value = cast(input(f"{prompt} [{default}]: ").strip() or default)
-            if low <= value <= high:
-                return value
+            return cast(input(f"{prompt} [{default}]: ").strip() or default)
         except ValueError:
-            pass
-        print(f"Enter a value from {low} to {high}.")
+            print("Enter a valid number.")
 
 
 def authorized_devices(devices, saved_pool, parent_mig=False):
