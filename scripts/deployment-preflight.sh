@@ -261,9 +261,11 @@ elif [[ "$llm_mode" == gateway ]]; then
   if [[ -z "$gateway_model" || $(env_value DEFAULT_MODEL) != "openai:$gateway_model" ]]; then
     fail 'Set one gateway model and use the matching DEFAULT_MODEL=openai:<model>.'
   elif [[ $(env_value SAHAYA_JOIN_LLM_NETWORK) == true ]]; then
+    # Keep these local gateway model IDs aligned with deploy/llm/stack.py.
     case "$(env_value SAHAYA_LLM_PROFILE production):$gateway_model" in
       production:Qwen/Qwen3.8-27B-FP8) ;;
-      tyrone-t4:Qwen/Qwen3-4B-Instruct-2507)
+      gemma-mtp:google/gemma-4-12B-it-qat-w4a16-ct) ;;
+      tyrone-t4:Qwen/Qwen3-4B-Instruct-2507 | tyrone-gemma-t4:google/gemma-4-12B-it-qat-w4a16-ct)
         [[ "$instance" != sahaya ]] || fail 'The Tyrone profile requires an isolated deployment instance.' ;;
       *) fail 'The configured local gateway model does not match the pinned serving profile.' ;;
     esac

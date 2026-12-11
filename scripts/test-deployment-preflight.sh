@@ -357,6 +357,60 @@ SAHAYA_TEST_EXISTING=true launcher basic gateway start >/dev/null
 grep -Eq '^run .*--network sahaya-llm ' "$SAHAYA_TEST_TRACE"
 grep -Fxq 'LLM_ROUTER_ENABLED=true' "$TEST_DIR/gateway.env"
 if grep -Eq '^LLM_ROUTER_(PRIMARY|SECONDARY|FALLBACK)_MODEL=' "$TEST_DIR/gateway.env"; then exit 1; fi
+
+startup_gateway_env() {
+  local profile=$1 model=$2 instance=$3 join_network=$4
+  local url="http://$instance-llm-gateway:18000/v1"
+  if [[ "$join_network" == false ]]; then url=https://inference.example.test/v1; fi
+  cat >"$TEST_DIR/startup-gateway.env" <<ENV
+SAHAYA_DATA_DIR=$TEST_DIR/data
+SAHAYA_INSTANCE=$instance
+SAHAYA_LLM_MODE=gateway
+SAHAYA_LLM_PROFILE=$profile
+SAHAYA_JOIN_LLM_NETWORK=$join_network
+SAHAYA_LOCAL_MING=false
+SAHAYA_LOCAL_QWEN=false
+OPENAI_BASE_URL=$url
+OPENAI_MODELS=$model
+DEFAULT_MODEL=openai:$model
+OPENAI_API_KEY=synthetic-test-value
+ENV
+  : >"$SAHAYA_TEST_TRACE"
+}
+
+while read -r profile model instance; do
+  startup_gateway_env "$profile" "$model" "$instance" true
+  SAHAYA_TEST_NETWORK_EXISTS=true launcher tts startup-gateway start >/dev/null
+  grep -Eq "^run .*--name $instance-app .*--network $instance-llm " "$SAHAYA_TEST_TRACE"
+done <<'PROFILES'
+production Qwen/Qwen3.8-27B-FP8 sahaya
+tyrone-t4 Qwen/Qwen3-4B-Instruct-2507 tyrone-qwen
+gemma-mtp google/gemma-4-12B-it-qat-w4a16-ct sahaya
+tyrone-gemma-t4 google/gemma-4-12B-it-qat-w4a16-ct tyrone-gemma
+PROFILES
+
+startup_gateway_env production example/external-model sahaya false
+SAHAYA_TEST_NETWORK_EXISTS=false launcher tts startup-gateway start >/dev/null
+grep -Eq '^run .*--name sahaya-app ' "$SAHAYA_TEST_TRACE"
+if grep -Eq '^run .*--network sahaya-llm ' "$SAHAYA_TEST_TRACE"; then exit 1; fi
+
+reject_gateway_start() {
+  if SAHAYA_TEST_NETWORK_EXISTS=true launcher tts startup-gateway start >"$TEST_DIR/error" 2>&1; then
+    printf 'Expected application startup to reject this gateway configuration.\n' >&2
+    exit 1
+  fi
+  grep -Fq "$1" "$TEST_DIR/error"
+  if grep -q '^run ' "$SAHAYA_TEST_TRACE"; then exit 1; fi
+}
+
+startup_gateway_env gemma-mtp Qwen/Qwen3.8-27B-FP8 sahaya true
+reject_gateway_start 'does not match the pinned serving profile'
+startup_gateway_env tyrone-t4 Qwen/Qwen3-4B-Instruct-2507 sahaya true
+reject_gateway_start 'requires an isolated deployment instance'
+startup_gateway_env tyrone-gemma-t4 google/gemma-4-12B-it-qat-w4a16-ct sahaya true
+reject_gateway_start 'requires an isolated deployment instance'
+printf '%s\n' 'Application startup validates all managed gateway profiles and accepts external model IDs.'
+
 : >"$SAHAYA_TEST_TRACE"
 launcher tts full models-build
 if grep -Eq '^pull .*llama|^build .*sahaya-app' "$SAHAYA_TEST_TRACE"; then exit 1; fi
