@@ -357,6 +357,36 @@ esac
         self.assertEqual(self.read_settings()["OPENAI_BASE_URL"], "http://sahaya-llm-gateway:8000/v1")
         self.assertEqual(cli.assets.selected(self.read_settings(), config)[:2], ["gemma-mtp-target", "gemma-mtp-assistant"])
 
+    def test_gemma_t4_install_uses_one_authorized_device_and_remote_speech(self):
+        self.set_inventory(mig=False, capability="7.5")
+        answers = ["", "http://ming.example.test:8773", "", "http://qwen.example.test:8771", "", "",
+                   "example.edu", "y"]
+        output = self.execute(answers, "--instance", "tyrone-gemma-test", "--profile", "tyrone-gemma-t4",
+                              "--max-model-len", "8192", env={"NVIDIA_VISIBLE_DEVICES": "1"})
+        self.assertNotIn("Number of Gemma LLM instances", output)
+        self.assertNotIn("Pipeline parallel size", output)
+        self.assertNotIn("device number", output)
+        config = json.loads(self.replicas.read_text())
+        self.assertEqual(config["replicas"], [{"port": 8001, "devices": [device(101, "GPU")]}])
+        self.assertEqual(config["image"], cli.stack.GEMMA_T4_IMAGE)
+        self.assertEqual(config["max_context"], 8192)
+        self.assertNotIn("instance_counts", config)
+        site = self.read_settings()
+        self.assertEqual(site["MING3_TTS_BASE_URL"], "http://ming.example.test:8773")
+        self.assertEqual(site["QWEN3_TTS_BASE_URL"], "http://qwen.example.test:8771")
+        for key in (*cli.VOICE_MODES, "SAHAYA_WITH_VIDEO"):
+            self.assertEqual(site[key], "false")
+        self.assertEqual(cli.assets.selected(site, config), ["gemma-mtp-target", "gemma-mtp-assistant"])
+        self.execute()
+
+    def test_gemma_t4_requires_a_separate_instance_and_sm75(self):
+        self.set_inventory(mig=False)
+        self.assertIn("separate checkout", self.execute((), "--profile", "tyrone-gemma-t4", succeeds=False))
+        self.assertIn("compute capability 7.5", self.execute(
+            (), "--profile", "tyrone-gemma-t4", "--instance", "tyrone-gemma-test", succeeds=False))
+        self.set_inventory(mig=False, capability="7.5")
+        self.assertIn("Ampere or newer", self.execute(("2",), succeeds=False))
+
     def test_apply_reallocates_surplus_gemma_gpu_and_preserves_credentials(self):
         self.set_inventory(slots=10)
         self.execute(["2", "7", "g", "", "10", "g", "", "11", "g", "", "12", "", "example.edu", "y"])

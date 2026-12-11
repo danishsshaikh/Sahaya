@@ -1,0 +1,4 @@
+FROM docker.io/vllm/vllm-openai:v0.28.0-cu129@sha256:50509e700235cea487715cedeb501d20a1cd15fa6a54ce93688284bd0d96995d
+
+COPY turing_patch.py /opt/sahaya/turing_patch.py
+RUN python3 /opt/sahaya/turing_patch.py

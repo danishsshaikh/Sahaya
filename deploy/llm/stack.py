@@ -26,6 +26,8 @@ MODEL = "Qwen/Qwen3.8-27B-FP8"
 REVISION = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81"
 SNAPSHOT = f"models--Qwen--Qwen3.8-27B-FP8/snapshots/{REVISION}"
 GEMMA_PROFILE = "gemma-mtp"
+GEMMA_T4_PROFILE = "tyrone-gemma-t4"
+GEMMA_T4_IMAGE = "localhost/sahaya-vllm-gemma-t4:0.28.0-cu129"
 GEMMA_MODEL = "google/gemma-4-12B-it-qat-w4a16-ct"
 GEMMA_REVISION = "1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee"
 GEMMA_ASSISTANT = "google/gemma-4-12B-it-qat-q4_0-unquantized-assistant"
@@ -51,7 +53,11 @@ def is_staging(config):
 
 
 def is_gemma(config):
-    return config.get("profile") == GEMMA_PROFILE
+    return config.get("profile") in (GEMMA_PROFILE, GEMMA_T4_PROFILE)
+
+
+def is_gemma_t4(config):
+    return config.get("profile") == GEMMA_T4_PROFILE
 
 
 def model_name(config):
@@ -82,7 +88,8 @@ def validate(config):
             raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
     staging = is_staging(config)
     gemma = is_gemma(config)
-    if config.get("profile", "production") not in ("production", STAGING_PROFILE, GEMMA_PROFILE):
+    gemma_t4 = is_gemma_t4(config)
+    if config.get("profile", "production") not in ("production", STAGING_PROFILE, GEMMA_PROFILE, GEMMA_T4_PROFILE):
         raise ValueError("Unsupported serving profile")
     tp = config.get("tensor_parallel", 1)
     context = config.get("max_context")
@@ -92,7 +99,8 @@ def validate(config):
         raise ValueError('max_context must be a supported token count, "auto", or -1')
     if staging and (config["image"] != STAGING_IMAGE or config["pipeline_parallel"] != 1 or tp != 1):
         raise ValueError("Tyrone staging uses the pinned CUDA 12.9 image and one GPU per instance")
-    if gemma and (config["image"] != PRODUCTION_IMAGE or config["pipeline_parallel"] != 1 or tp != 1):
+    if gemma and (config["image"] != (GEMMA_T4_IMAGE if gemma_t4 else PRODUCTION_IMAGE)
+                  or config["pipeline_parallel"] != 1 or tp != 1):
         raise ValueError("Gemma QAT + MTP requires the pinned vLLM image and exactly one device per instance")
     # Attention head counts below apply to the pinned production checkpoint.
     if not staging and (24 % tp or (4 % tp and tp % 4)):
@@ -104,13 +112,16 @@ def validate(config):
     if not address.is_loopback:
         if not any(address in ipaddress.ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
             raise ValueError("The gateway must bind to loopback or an explicit private IPv4 address")
-    if config["image"] != PRODUCTION_IMAGE and not re.fullmatch(
+    local_image = GEMMA_T4_IMAGE if gemma_t4 else PRODUCTION_IMAGE
+    if config["image"] != local_image and not re.fullmatch(
         r"[A-Za-z0-9_./:-]+@sha256:[a-f0-9]{64}", config["image"]
     ):
         raise ValueError("Use the local image built by this stack or a digest-pinned vLLM image")
     replicas = config["replicas"]
     if not isinstance(replicas, list) or not 1 <= len(replicas) <= 32:
         raise ValueError("Configure between 1 and 32 LLM instances")
+    if gemma_t4 and (len(replicas) != 1 or config.get("reserved_devices") or not address.is_loopback):
+        raise ValueError("Tyrone Gemma T4 requires one instance, a loopback gateway and no additional local GPU allocations")
     expected = config["pipeline_parallel"] * tp
     reserved = config.get("reserved_devices", [])
     if not isinstance(reserved, list) or any(not isinstance(d, str) or not UUID.fullmatch(d) for d in reserved):
@@ -141,6 +152,8 @@ def validate(config):
         for device in devices:
             if not isinstance(device, str) or not UUID.fullmatch(device):
                 raise ValueError("Use GPU- or MIG- UUIDs from the approved CDI allocation, never indices or all")
+            if gemma_t4 and not device.startswith("GPU-"):
+                raise ValueError("Tyrone Gemma T4 requires one whole NVIDIA GPU")
             if device.lower() in seen:
                 raise ValueError(f"Overlapping device assignment on LLM instance {index}: {device}")
             seen.add(device.lower())
@@ -202,6 +215,11 @@ def replica_args(config, replica):
         if key in config and (key != "tensor_parallel" or not is_gemma(config)):
             args.extend((option, str(config[key])))
     if is_gemma(config):
+        if is_gemma_t4(config):
+            args += ["--dtype", "float16", "--attention-backend", "TRITON_ATTN",
+                     "--language-model-only", "--max-num-batched-tokens", "2048"]
+            if "max_concurrent" not in config:
+                args += ["--max-num-seqs", "1"]
         return args + [
             "--quantization", "compressed-tensors", "--reasoning-parser", "gemma4",
             "--tool-call-parser", "gemma4", "--enforce-eager",
@@ -220,6 +238,7 @@ def replica_args(config, replica):
 # Reports intentionally contain fixed messages and structured runtime facts.
 # Startup logs can include site paths or request data and stay local.
 REMEDIES = {
+    "turing_attention": "Check the SM75 backport and TRITON_ATTN startup log. The patched T4 image is required for Gemma's 512-wide attention.",
     "context": "The requested context exceeds the available KV cache. Add memory or explicitly select vLLM --max-model-len auto or a supported token count.",
     "vram": 'Check free memory on each selected device. If the model context does not fit, add resources or explicitly select vLLM --max-model-len auto or a supported token count.',
     "visibility": "Compare allocated UUIDs with nvidia-ctk cdi list and CUDA visibility. Check OCI access, CDI spec and MIG layout.",
@@ -236,6 +255,7 @@ REMEDIES = {
 def classify_failure(output):
     payload = output.lower()
     for category, terms in (
+        ("turing_attention", ("out of resource: shared memory", "out of resources: shared memory", "sm75 attention backport")),
         ("context", ("max seq len", "larger than the available kv cache memory")),
         ("vram", ("out of memory", "insufficient free vram", "free memory", "kv cache", "outofmemory")),
         ("mtp", ("gemma4_mtp", "gemma mtp", "gemma4_unified_assistant", "vision_embedder.patch_dense")),
@@ -394,7 +414,11 @@ def main():
     try:
         if args.action == "build":
             config = json.loads(args.config.read_text()) if args.config.is_file() else {}
-            if is_staging(config):
+            if is_gemma_t4(config):
+                if namespace == "sahaya":
+                    raise ValueError("Tyrone Gemma T4 requires an isolated instance name")
+                run("build", "-f", str(ROOT / "Dockerfile.gemma-t4"), "-t", GEMMA_T4_IMAGE, str(ROOT))
+            elif is_staging(config):
                 if namespace == "sahaya":
                     raise ValueError("Tyrone staging requires an isolated instance name")
                 run("pull", STAGING_IMAGE)
@@ -416,12 +440,12 @@ def main():
         replicas = validate(config)
         reconciling = args.action == "reconcile"
         if reconciling:
-            if not is_gemma(config) or args.previous_config is None:
+            if config.get("profile") != GEMMA_PROFILE or args.previous_config is None:
                 raise ValueError("Gemma reconciliation requires the previous configuration")
             previous = json.loads(args.previous_config.read_text())
-            if not is_gemma(previous):
+            if previous.get("profile") != GEMMA_PROFILE:
                 raise ValueError("Gemma reconciliation cannot change serving profiles")
-        if is_staging(config) and namespace == "sahaya":
+        if (is_staging(config) or is_gemma_t4(config)) and namespace == "sahaya":
             raise ValueError("Tyrone staging requires an isolated instance name")
         gateway = proxy_config(replicas, config["gateway_port"], namespace)
         if args.action == "config":

@@ -261,8 +261,10 @@ def voice_environment(config, site, devices):
     return result
 
 
-def gemma_device_fits(item, utilization, releasing=False):
-    if item.capability and float(item.capability) < 8:
+def gemma_device_fits(item, utilization, releasing=False, t4=False):
+    if t4 and (item.parent or item.capability != "7.5"):
+        return False
+    if not t4 and item.capability and float(item.capability) < 8:
         return False
     if item.total is None:
         return True
@@ -278,23 +280,29 @@ def configure_allocations(config, site, devices, instance, engine):
     selectable = authorized_devices(devices, config.get("gpu_pool"))
     pool = {item.uuid for item in selectable}
     staging = stack.is_staging(config)
+    gemma_t4 = stack.is_gemma_t4(config)
     capability_floor = 7.5 if staging else 9
     label = "Tyrone Qwen FP16" if staging else "Production Qwen FP8"
     production_available = any(not item.capability or float(item.capability) >= capability_floor for item in selectable)
     parents = {item.parent for item in devices.values() if item.parent}
     gemma_candidates = [item for item in selectable if item.uuid not in parents
-                        and gemma_device_fits(item, config["gpu_memory_utilization"] if stack.is_gemma(config) else 0.90)]
+                        and gemma_device_fits(item, config["gpu_memory_utilization"] if stack.is_gemma(config) else 0.90,
+                                              t4=gemma_t4)]
     default = {"gemma": "g", stack.GEMMA_PROFILE: "g", "external": "r"}.get(config.get("llm_backend"), "l")
     if site and site.get("SAHAYA_JOIN_LLM_NETWORK") == "false" and config.get("llm_backend") != "gemma":
         default = "r"
     if default == "l" and not production_available:
         default = "g" if gemma_candidates else "r"
-    print("\nChoose your AI model")
-    print(f"  1. {label} — vLLM" + ("" if production_available else " (compatible assigned GPU required)"))
-    print("  2. Gemma 4 12B QAT + MTP — vLLM" + ("" if gemma_candidates else " (compatible assigned GPU required)"))
-    print("  3. Connect to an existing AI server")
-    choice = input(f"Choose 1, 2 or 3 [{dict(l=1, g=2, r=3)[default]}]: ").strip().lower()
-    remote = {"1": "l", "2": "g", "3": "r"}.get(choice, choice or default)
+    if gemma_t4:
+        print("\nAI model: Gemma 4 12B QAT + MTP on one Turing (SM75) GPU")
+        remote = "g"
+    else:
+        print("\nChoose your AI model")
+        print(f"  1. {label} — vLLM" + ("" if production_available else " (compatible assigned GPU required)"))
+        print("  2. Gemma 4 12B QAT + MTP — vLLM" + ("" if gemma_candidates else " (compatible assigned GPU required)"))
+        print("  3. Connect to an existing AI server")
+        choice = input(f"Choose 1, 2 or 3 [{dict(l=1, g=2, r=3)[default]}]: ").strip().lower()
+        remote = {"1": "l", "2": "g", "3": "r"}.get(choice, choice or default)
     if remote not in ("l", "g", "r"):
         raise SetupError("Select model option 1, 2 or 3.")
     llm_devices = set()
@@ -311,10 +319,12 @@ def configure_allocations(config, site, devices, instance, engine):
     else:
         if remote == "g":
             if not gemma_candidates:
+                if gemma_t4:
+                    raise SetupError("Tyrone Gemma needs an authorized whole CDI GPU with compute capability 7.5 and enough free VRAM for both checkpoints.")
                 raise SetupError("Gemma QAT + MTP needs an authorized Ampere or newer CDI device with enough free memory for both checkpoints.")
             saved_count = len(old_replicas) if stack.is_gemma(config) else 6
             limit = min(32, len(gemma_candidates))
-            count = number("Number of Gemma LLM instances", min(saved_count, limit), 1, limit)
+            count = 1 if gemma_t4 else number("Number of Gemma LLM instances", min(saved_count, limit), 1, limit)
             if not stack.is_gemma(config):
                 config.update(profile=stack.GEMMA_PROFILE, image=stack.PRODUCTION_IMAGE, gpu_memory_utilization=0.90)
             config.pop("tensor_parallel", None)
@@ -385,6 +395,9 @@ def configure_allocations(config, site, devices, instance, engine):
             choices["r"] = "[r]emote"
         if allow_cpu:
             choices["c"] = "[c]pu"
+        if gemma_t4:
+            choices = {"r": "[r]emote", "s": "[s]kip"} if url_key else {"s": "[s]kip"}
+            default = ("r" if not site or site.get(url_key) else "s") if url_key else "s"
         choice = input(f"{role}: " + ", ".join(choices.values()) + f" [{default}]: ").strip().lower() or default
         if choice not in choices:
             raise SetupError(f"Invalid {role} deployment option.")
@@ -437,7 +450,7 @@ def configure_allocations(config, site, devices, instance, engine):
                                      1, item.total)
     config.update(voice_instances=plan, reserved_devices=list(dict.fromkeys(services.values())), shared_devices=sorted(sharing),
                   service_memory_mib=estimates, cdi_devices={uuid: item.aliases[0] for uuid, item in assigned.items()})
-    if stack.is_gemma(config):
+    if stack.is_gemma(config) and not gemma_t4:
         config["instance_counts"] = {"gemma": len(config["replicas"]), **{key: len(value) for key, value in plan.items()}}
     else:
         config.pop("instance_counts", None)
@@ -445,7 +458,7 @@ def configure_allocations(config, site, devices, instance, engine):
     edits.update(SAHAYA_LLM_MODE="gateway", SAHAYA_INSTANCE=instance,
                  SAHAYA_LLM_PROFILE=config.get("profile", "production"),
                  SAHAYA_HTTP_PORT=str(number("Sahaya host port (loopback)", int(site.get("SAHAYA_HTTP_PORT", 13000 if instance != "sahaya" else 3000)), 1024, 65535)),
-                 SAHAYA_WITH_VIDEO=site.get("SAHAYA_WITH_VIDEO", "true"))
+                 SAHAYA_WITH_VIDEO="false" if gemma_t4 else site.get("SAHAYA_WITH_VIDEO", "true"))
     if remote != "r" and int(edits["SAHAYA_HTTP_PORT"]) == config["gateway_port"]:
         raise SetupError("Sahaya and its gateway require different host ports.")
     ports = [edits["SAHAYA_HTTP_PORT"]]
@@ -622,6 +635,8 @@ def validate_setup(config, site, devices, token, check_budget=True, running_role
             raise SetupError("The gateway credentials differ. Run setup --rotate-credentials.")
         if model != stack.model_name(config) or site.get("OPENAI_BASE_URL") != f"http://{instance}-llm-gateway:{config['gateway_port']}/v1":
             raise SetupError("The app endpoint does not match the configured local production gateway.")
+    if stack.is_gemma_t4(config) and any(site.get(key) != "false" for key in (*VOICE_MODES, "SAHAYA_WITH_VIDEO")):
+        raise SetupError("Tyrone Gemma T4 permits remote or skipped speech services and disables the local renderer.")
     if gemma:
         if (token != site.get("OPENAI_API_KEY") or not stack.TOKEN.fullmatch(token or "")
                 or model != assets.GEMMA_MODEL or site.get("OPENAI_BASE_URL") != "http://llama-gemma:8080/v1"
@@ -677,7 +692,10 @@ def validate_setup(config, site, devices, token, check_budget=True, running_role
                     raise SetupError("The planned GPU budget is below a first-pass checkpoint estimate. Add capacity or use an independent endpoint; precision and offload stay fixed.")
     for uuid in sorted(combined):
         item = devices[uuid.lower()]
-        minimum = 8 if stack.is_gemma(config) else 7.5 if gemma or stack.is_staging(config) else 9
+        if stack.is_gemma_t4(config) and uuid in llm and (item.parent or item.capability != "7.5"):
+            raise SetupError("Tyrone Gemma T4 requires a whole device with compute capability 7.5.")
+        minimum = (7.5 if gemma or stack.is_staging(config) or stack.is_gemma_t4(config) else
+                   8 if stack.is_gemma(config) else 9)
         if uuid in llm and item.capability and float(item.capability) < minimum:
             raise SetupError(f"The selected local serving profile requires CUDA compute capability {minimum}.")
         if (uuid in llm and check_budget and "AI model" not in running_roles
@@ -833,12 +851,19 @@ def setup_locked(reconfigure, rotate, engine, instance, runtime, keep_groups, pr
             config.update(profile=profile, image=stack.STAGING_IMAGE, pipeline_parallel=1,
                           gpu_memory_utilization=0.80)
             config.pop("tensor_parallel", None)
+        elif profile == stack.GEMMA_T4_PROFILE:
+            config.update(profile=profile, image=stack.GEMMA_T4_IMAGE, pipeline_parallel=1,
+                          gpu_memory_utilization=0.90, gateway_bind="127.0.0.1")
+            config.pop("tensor_parallel", None)
+            config.pop("max_concurrent", None)
         else:
             for key in ("image", "pipeline_parallel", "gpu_memory_utilization"):
                 config[key] = template[key]
             config["profile"] = "production"
     if stack.is_staging(config) and instance == "sahaya":
         raise SetupError("Use a separate staging instance name with --profile tyrone-t4.")
+    if stack.is_gemma_t4(config) and instance == "sahaya":
+        raise SetupError("Use a separate checkout and --instance name with --profile tyrone-gemma-t4.")
     if config.get("token_file") != "./gateway-token":
         raise SetupError("The existing token path uses manual configuration. See the administrator guide.")
     configure = reconfigure or replica_text is None or site_text is None
@@ -1351,6 +1376,8 @@ def operate(action, engine, site, config):
             run(*curl, f"http://127.0.0.1:{config['gateway_port']}/health")
             acceptance += ["--base-url", f"http://127.0.0.1:{config['gateway_port']}/v1", "--token-file", TOKEN,
                            "--model", stack.model_name(config)]
+            if stack.is_gemma_t4(config):
+                acceptance += ["--concurrency", "1"]
         elif config.get("llm_backend") == "gemma":
             acceptance += ["--base-url", site["OPENAI_BASE_URL"], "--model", site["OPENAI_MODELS"],
                            "--token-file", TOKEN, "--engine", engine,
@@ -1498,8 +1525,9 @@ def apply_counts(engine_override):
         old_env = parse_env(env_text)
         previous = read_replicas(replica_text, REPLICAS)
         engine = engine_override or site.get("SAHAYA_DEPLOY_ENGINE", "podman")
-        if not stack.is_gemma(previous) or not previous.get("managed_llm") or "voice_instances" not in previous:
-            raise SetupError("Instance counts apply to a guided Gemma QAT + MTP deployment.")
+        if (previous.get("profile") != stack.GEMMA_PROFILE or not previous.get("managed_llm")
+                or "voice_instances" not in previous):
+            raise SetupError("Instance counts apply to the standard guided Gemma QAT + MTP deployment.")
         instance, _, _ = commands(site, engine)
         installer.check_engine(engine, site.get("SAHAYA_PODMAN_RUNTIME", ""))
         devices = discover_devices()
@@ -1605,7 +1633,8 @@ def main():
     parser.add_argument("action", choices=["inspect", "install", "setup", "download", "build", "start", "status", "verify", "restart", "stop", "apply"])
     parser.add_argument("--verbose", action="store_true", help="Show detailed hardware and installer diagnostics")
     parser.add_argument("--engine", choices=["podman", "docker"], help="Container engine, normally selected during setup")
-    parser.add_argument("--profile", choices=["production", stack.STAGING_PROFILE], help="Select a pinned local serving profile")
+    parser.add_argument("--profile", choices=["production", stack.STAGING_PROFILE, stack.GEMMA_T4_PROFILE],
+                        help="Select a pinned local serving profile")
     parser.add_argument("--instance", help="Isolate a new deployment with this container/network name prefix")
     parser.add_argument("--oci-runtime", help="Configure an installed Podman OCI runtime")
     parser.add_argument("--keep-groups", action="store_true", help="Preserve administrator-approved supplementary GPU groups with crun")

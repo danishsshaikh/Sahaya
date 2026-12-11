@@ -4,6 +4,7 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import runpy
 import sys
 from uuid import UUID
 
@@ -26,7 +27,7 @@ def cuda_devices():
     return driver_version.value, identities
 
 
-def check_architecture(snapshot, pp, context, staging, assistant=None):
+def check_architecture(snapshot, pp, context, staging, assistant=None, gemma_t4=False):
     from vllm import ModelRegistry
     from vllm.config import ModelConfig
     from vllm.model_executor.models.interfaces import supports_pp
@@ -39,7 +40,7 @@ def check_architecture(snapshot, pp, context, staging, assistant=None):
     quantization = "compressed-tensors" if assistant else None if staging else "fp8"
     if quantization and config.get("quantization_config", {}).get("quant_method") != quantization:
         raise RuntimeError(f"The checkpoint must contain {quantization} quantization metadata")
-    metadata = ModelConfig(model=snapshot, model_impl="vllm", dtype="float16" if staging else "auto",
+    metadata = ModelConfig(model=snapshot, model_impl="vllm", dtype="float16" if staging or gemma_t4 else "auto",
                            quantization=quantization, max_model_len=context, enforce_eager=bool(assistant))
     implementation, _ = ModelRegistry.resolve_model_cls(config["architectures"], metadata)
     if pp > 1 and not supports_pp(implementation):
@@ -62,6 +63,7 @@ def main():
     snapshot, pp, context, utilization, profile, *assistants = sys.argv[2:]
     assistant = next(iter(assistants), None)
     staging = profile == "tyrone-t4"
+    gemma_t4 = profile == "tyrone-gemma-t4"
     cuda, visible = cuda_devices()
     expected = [device.split("-", 1)[1].lower() for device in requested]
     if len(visible) != world or set(visible) != set(expected):
@@ -86,7 +88,14 @@ def main():
             raise RuntimeError("Multi-rank MIG requires driver CUDA 13+, loaded NCCL 2.31+, and NCCL_MNNVL_ENABLE=0")
     if staging and (gpu.major, gpu.minor) < (7, 5):
         raise RuntimeError(f"Rank {rank} is below the Turing FP16 capability floor")
-    if assistant and gpu.major < 8:
+    if gemma_t4:
+        if not assistant or world != 1 or (gpu.major, gpu.minor) != (7, 5):
+            raise RuntimeError("Tyrone Gemma MTP requires one CUDA SM75 device and the pinned assistant")
+        try:
+            runpy.run_path("/opt/sahaya/turing_patch.py")["verify_installed"]()
+        except (OSError, ValueError, KeyError) as error:
+            raise RuntimeError("The pinned SM75 attention backport could not be verified") from error
+    elif assistant and gpu.major < 8:
         raise RuntimeError("Gemma MTP requires Ampere or newer for the pinned BF16-activation checkpoint")
     if not staging and not assistant and gpu.major < 9:
         raise RuntimeError(f"Rank {rank} does not support Hopper FP8 kernels")
@@ -118,7 +127,7 @@ def main():
             dist.destroy_process_group()
     if rank == 0:
         check_architecture(snapshot, int(pp), None if context == "model" else -1 if context == "auto" else int(context),
-                           staging, assistant)
+                           staging, assistant, gemma_t4)
         print("GPU visibility, communication and vLLM model registration verified.", flush=True)
 
 

@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 import acceptance
 from acceptance import RejectRedirects, gateway_request
 import stack
+import turing_patch
 from stack import (
     MODEL, classify_failure, print_status, probe_replicas, proxy_config, replica_args, validate,
     inventory, STAGING_IMAGE, STAGING_MODEL, STAGING_PROFILE, snapshot_path,
@@ -83,6 +84,71 @@ class StackValidation(unittest.TestCase):
         for key in ("pipeline_parallel", "tensor_parallel"):
             with self.assertRaisesRegex(ValueError, "exactly one device"):
                 validate({**self.config, key: 2})
+
+    def test_gemma_t4_profile_is_single_gpu_and_preserves_the_same_mtp_pair(self):
+        self.config.update(pipeline_parallel=1)
+        self.config["replicas"][0]["devices"] = [device(1, "GPU")]
+        production = {**self.config, "profile": stack.GEMMA_PROFILE}
+        tyrone = {**self.config, "profile": stack.GEMMA_T4_PROFILE, "image": stack.GEMMA_T4_IMAGE, "max_context": 8192}
+        production_args = replica_args(production, validate(production)[0])
+        t4_args = replica_args(tyrone, validate(tyrone)[0])
+        self.assertEqual(production_args[0], t4_args[0])
+        for flag in ("--speculative-config", "--served-model-name", "--quantization"):
+            self.assertEqual(production_args[production_args.index(flag) + 1], t4_args[t4_args.index(flag) + 1])
+        for flag, value in {"--dtype": "float16", "--attention-backend": "TRITON_ATTN",
+                            "--max-model-len": "8192", "--max-num-seqs": "1"}.items():
+            self.assertEqual(t4_args[t4_args.index(flag) + 1], value)
+            self.assertNotIn(flag, production_args)
+        for flag in ("--language-model-only", "--max-num-batched-tokens"):
+            self.assertIn(flag, t4_args)
+            self.assertNotIn(flag, production_args)
+        for edits in ({"gateway_bind": "10.0.0.1"}, {"image": stack.PRODUCTION_IMAGE}, {"pipeline_parallel": 2},
+                      {"replicas": [{"port": 8001, "devices": [device(1)]}]},
+                      {"replicas": [*tyrone["replicas"], {"port": 8002, "devices": [device(2, "GPU")]}]}):
+            with self.assertRaises(ValueError):
+                validate({**tyrone, **edits})
+
+    def test_t4_build_uses_its_own_image(self):
+        self.config["profile"] = stack.GEMMA_T4_PROFILE
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "replicas.json"
+            config.write_text(json.dumps(self.config))
+            with (patch.object(sys, "argv", ["stack.py", "build", "--config", str(config), "--instance", "t4-test"]),
+                  patch.object(stack, "diagnostics", None), patch.object(stack.subprocess, "run") as run):
+                stack.main()
+        cmd = run.call_args_list[0].args[0]
+        self.assertIn(stack.GEMMA_T4_IMAGE, cmd)
+        self.assertIn(str(stack.ROOT / "Dockerfile.gemma-t4"), cmd)
+        self.assertNotIn(stack.PRODUCTION_IMAGE, cmd)
+
+    def test_turing_backport_is_limited_to_sm75_large_half_precision_tiles(self):
+        from hashlib import sha256
+
+        source = (b"def tiles(head_size_padded, q, num_queries_per_kv):\n"
+                  b"    TILE_SIZE_PREFILL = 32\n    TILE_SIZE_DECODE = 32\n"
+                  + turing_patch.ANCHOR + b"    return TILE_SIZE_PREFILL, TILE_SIZE_DECODE\n")
+        with patch.object(turing_patch, "ORIGINAL_SHA256", sha256(source).hexdigest()):
+            patched = turing_patch.patch_source(source)
+            with self.assertRaisesRegex(ValueError, "differs"):
+                turing_patch.patch_source(source + b"\n")
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "attention.py"
+                path.write_bytes(patched)
+                with patch.object(turing_patch, "installed_source", return_value=path):
+                    turing_patch.verify_installed()
+                    path.write_bytes(source)
+                    with self.assertRaisesRegex(ValueError, "missing"):
+                        turing_patch.verify_installed()
+        for cc, head, width, expected in (
+            ((7, 5), 512, 2, (16, 16)), ((7, 5), 256, 2, (32, 32)),
+            ((7, 5), 512, 1, (32, 32)), ((9, 0), 512, 2, (32, 32)),
+        ):
+            scope = {
+                "current_platform": SimpleNamespace(is_cuda=lambda: True),
+                "torch": SimpleNamespace(cuda=SimpleNamespace(get_device_capability=lambda _: cc)),
+            }
+            exec(patched, scope)
+            self.assertEqual(scope["tiles"](head, SimpleNamespace(device="cuda:0", element_size=lambda: width), 1), expected)
 
     def test_gemma_verification_exercises_schema_reasoning_and_auto_tool_calls(self):
         seen = []
