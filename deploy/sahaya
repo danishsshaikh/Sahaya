@@ -5,7 +5,7 @@ action=unknown
 verbose=false
 for argument in "$@"; do
   case "$argument" in
-    inspect|install|setup|download|build|start|status|verify|restart|stop|logs)
+    inspect|install|setup|download|build|start|status|verify|restart|stop|apply|logs)
       if [ "$action" = unknown ]; then action="$argument"; fi ;;
     --verbose) verbose=true ;;
   esac

@@ -26,29 +26,41 @@ def cuda_devices():
     return driver_version.value, identities
 
 
-def check_architecture(snapshot, pp, context, staging):
+def check_architecture(snapshot, pp, context, staging, assistant=None):
     from vllm import ModelRegistry
     from vllm.config import ModelConfig
     from vllm.model_executor.models.interfaces import supports_pp
 
     config = json.loads((Path(snapshot) / "config.json").read_text())
-    expected = "Qwen3ForCausalLM" if staging else "Qwen3_5ForConditionalGeneration"
+    expected = ("Gemma4UnifiedForConditionalGeneration" if assistant else
+                "Qwen3ForCausalLM" if staging else "Qwen3_5ForConditionalGeneration")
     if config.get("architectures") != [expected]:
         raise RuntimeError("Unexpected checkpoint architecture")
-    if not staging and config.get("quantization_config", {}).get("quant_method") != "fp8":
-        raise RuntimeError("The checkpoint must contain native FP8 quantization metadata")
+    quantization = "compressed-tensors" if assistant else None if staging else "fp8"
+    if quantization and config.get("quantization_config", {}).get("quant_method") != quantization:
+        raise RuntimeError(f"The checkpoint must contain {quantization} quantization metadata")
     metadata = ModelConfig(model=snapshot, model_impl="vllm", dtype="float16" if staging else "auto",
-                           quantization=None if staging else "fp8", max_model_len=context)
+                           quantization=quantization, max_model_len=context, enforce_eager=bool(assistant))
     implementation, _ = ModelRegistry.resolve_model_cls(config["architectures"], metadata)
     if pp > 1 and not supports_pp(implementation):
         raise RuntimeError("The installed model implementation lacks pipeline-parallel support")
+    if assistant:
+        from vllm.config import ParallelConfig, SpeculativeConfig
+        draft = json.loads((Path(assistant) / "config.json").read_text())
+        if draft.get("model_type") != "gemma4_unified_assistant" or draft.get("quantization_config"):
+            raise RuntimeError("Gemma MTP requires the pinned unquantized Unified assistant")
+        spec = SpeculativeConfig(method="mtp", model=assistant, num_speculative_tokens=4,
+                                 target_model_config=metadata, target_parallel_config=ParallelConfig())
+        if spec.draft_model_config.hf_config.model_type != "gemma4_mtp" or spec.method == "draft_model":
+            raise RuntimeError("Gemma MTP was not registered as the native assistant")
 
 
 def main():
     rank = int(os.environ["LOCAL_RANK"])
     world = int(os.environ["WORLD_SIZE"])
     requested = sys.argv[1].split(",")
-    snapshot, pp, context, utilization, profile = sys.argv[2:]
+    snapshot, pp, context, utilization, profile, *assistants = sys.argv[2:]
+    assistant = next(iter(assistants), None)
     staging = profile == "tyrone-t4"
     cuda, visible = cuda_devices()
     expected = [device.split("-", 1)[1].lower() for device in requested]
@@ -56,7 +68,7 @@ def main():
         raise RuntimeError(f"CUDA enumerated {visible}, expected exactly {expected}")
 
     version = ctypes.c_int()
-    if not staging or world > 1:
+    if not (staging or assistant) or world > 1:
         nccl = ctypes.CDLL(os.getenv("VLLM_NCCL_SO_PATH", "libnccl.so.2"))
         if nccl.ncclGetVersion(ctypes.byref(version)):
             raise RuntimeError("Cannot query the loaded NCCL library")
@@ -74,10 +86,16 @@ def main():
             raise RuntimeError("Multi-rank MIG requires driver CUDA 13+, loaded NCCL 2.31+, and NCCL_MNNVL_ENABLE=0")
     if staging and (gpu.major, gpu.minor) < (7, 5):
         raise RuntimeError(f"Rank {rank} is below the Turing FP16 capability floor")
-    if not staging and gpu.major < 9:
+    if assistant and gpu.major < 8:
+        raise RuntimeError("Gemma MTP requires Ampere or newer for the pinned BF16-activation checkpoint")
+    if not staging and not assistant and gpu.major < 9:
         raise RuntimeError(f"Rank {rank} does not support Hopper FP8 kernels")
     if free < total * float(utilization):
         raise RuntimeError(f"Rank {rank} has insufficient free VRAM for the configured utilization")
+    if assistant:
+        disk_bytes = sum((Path(path) / "model.safetensors").stat().st_size for path in (snapshot, assistant))
+        if disk_bytes >= total * float(utilization):
+            raise RuntimeError("Gemma MTP target and assistant exceed the preflight VRAM budget before KV cache and runtime")
 
     if world > 1:
         dist.init_process_group("nccl", timeout=timedelta(seconds=40))
@@ -99,7 +117,8 @@ def main():
         finally:
             dist.destroy_process_group()
     if rank == 0:
-        check_architecture(snapshot, int(pp), None if context == "model" else -1 if context == "auto" else int(context), staging)
+        check_architecture(snapshot, int(pp), None if context == "model" else -1 if context == "auto" else int(context),
+                           staging, assistant)
         print("GPU visibility, communication and vLLM model registration verified.", flush=True)
 
 

@@ -6,6 +6,7 @@
 - Use rootless Podman 4.4+ with cgroup v2 and subordinate UID/GID mappings. Use a dedicated deployment account with persistent storage for app data, model files, and container images.
 - For local GPU services, ask your administrator for an NVIDIA allocation, a compatible driver and Container Toolkit, and access to CDI devices. Select only your assigned devices.
 - For production Qwen3.8-27B FP8, use Hopper-class or newer GPUs. Multi-rank MIG deployments need distinct CUDA-visible slices, CUDA driver API 13.0+, and the topology checks in the [administrator guide](UNIVERSITY_DEPLOYMENT.md#gpu-topology-and-runtime-options).
+- Gemma 4 QAT + MTP uses one Ampere-class or newer GPU or MIG slice per instance. Confirm that the target, assistant and requested context fit during startup. See [Gemma memory and metrics](UNIVERSITY_DEPLOYMENT.md#gemma-memory-and-metrics).
 - For MP4 export, allow iptables rules within the renderer's container namespace and delegate the memory controller. The default renderer has an 8 GiB container limit.
 
 The installer can provision Python, Node.js, the Hugging Face client, and supported networking tooling privately. The administrator must configure host drivers, GPU partitions, cgroup delegation, and the container engine.
@@ -18,7 +19,7 @@ cd Sahaya
 deploy/sahaya install
 ```
 
-Choose the AI model. For local Qwen, enter the instance count and pipeline size. The installer assigns GPUs automatically from the deployment account's eligible CDI devices and respects saved GPU restrictions and `NVIDIA_VISIBLE_DEVICES`. On a shared host, have your administrator restrict GPU access or provide an explicit GPU UUID list through `NVIDIA_VISIBLE_DEVICES`. For Gemma, choose a device and select an existing GGUF checkpoint or the offered download. Choose the speech-service modes, counts and devices, then enter the signup email domain. Review the allocation summary and explicitly confirm any shared GPUs.
+Choose local Qwen FP8, local Gemma 4 12B QAT + MTP, or an existing AI server. Enter the local instance count and, for Qwen, the pipeline size. Gemma suggests six instances where enough devices are available. The installer assigns LLM GPUs automatically from eligible CDI devices. On a shared host, have your administrator restrict GPU access or provide an explicit UUID list via `NVIDIA_VISIBLE_DEVICES`. Choose the speech-service modes, counts and devices, then review the allocation, confirm any sharing and enter the signup email domain.
 
 Run the same command again to resume an interrupted installation. Every deployment command prints its private diagnostic log path. Logs normally live in `.models/logs`, with per-checkout user-state and temporary-directory fallbacks if needed.
 
@@ -40,9 +41,23 @@ deploy/sahaya restart
 deploy/sahaya stop
 ```
 
-Stopping preserves application data and downloaded models. To change allocations or instance counts, stop first and run `deploy/sahaya install --reconfigure`. Existing credentials and verified model files are reused. If an existing model configuration is invalid or references unavailable devices, follow the recovery prompt. Keep generated credentials, deployment logs, and any backups in `.models/config-backups` private.
+Stopping preserves application data and downloaded models. Use `deploy/sahaya install --reconfigure` during a maintenance window to change models or placement modes. If an existing configuration is invalid or references unavailable devices, follow the recovery prompt. Keep generated credentials, deployment logs, and backups in `.models/config-backups` private.
 
 For deployment acceptance, generate and edit a classroom. If enabled, enroll and switch teaching voices, generate narration, and play an exported MP4. Restart and confirm that the classroom and voice selections persist.
+
+### Change Gemma and speech instance counts
+
+Edit only `instance_counts` in `deploy/llm/replicas.json`. For example, move a GPU from the seventh Gemma instance to a second GPU-backed Ming worker by changing `gemma` from 7 to 6 and `ming` from 1 to 2.
+
+```json
+"instance_counts": {"gemma": 6, "ming": 2, "qwen": 1, "enhance": 1}
+```
+
+```bash
+deploy/sahaya apply
+```
+
+The command validates resources before stopping services. Schedule live changes during a maintenance window because the gateway or app may restart. Existing workers keep their devices where possible. A failed update attempts rollback. Rerun `apply` after an interruption to recover. For a stopped deployment, the command saves the allocations for the next startup.
 
 ## Install one step at a time
 
@@ -67,8 +82,8 @@ Subsequent commands use the saved engine. See the [administrator guide](UNIVERSI
 | Service | Port | Access |
 | --- | ---: | --- |
 | Sahaya | 3000 | Loopback, behind the trusted HTTPS proxy |
-| Qwen model gateway | 8000 | Loopback, authenticated |
-| vLLM / Gemma | 8001+ / 8080 | Private container networks |
+| Local model gateway | 8000 | Loopback, authenticated |
+| vLLM instances | 8001+ | Private container networks |
 | Ming / Qwen TTS | 8773 / 8771 | Private container network |
 | MP4 renderer | 9000 | Private container network |
 | Resemble Enhance | — | Local worker |

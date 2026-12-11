@@ -48,6 +48,13 @@ MODELS = {
     "gemma": Model("unsloth/gemma-4-12B-it-qat-GGUF", "980b060c40a8539ac159e0501a3e0f66a6365af3",
                    "gemma", (GEMMA_FILE,), pattern=GEMMA_FILE),
     "llm": Model(stack.MODEL, stack.REVISION, "hf", ("config.json", "model.safetensors.index.json")),
+    "gemma-mtp-target": Model(stack.GEMMA_MODEL, stack.GEMMA_REVISION, "hf", (
+        "config.json", "generation_config.json", "model.safetensors", "tokenizer.json",
+        "tokenizer_config.json", "processor_config.json", "chat_template.jinja",
+    )),
+    "gemma-mtp-assistant": Model(stack.GEMMA_ASSISTANT, stack.GEMMA_ASSISTANT_REVISION, "hf", (
+        "config.json", "generation_config.json", "model.safetensors",
+    )),
     "llm-tyrone": Model(stack.STAGING_MODEL, stack.STAGING_REVISION, "hf",
                         ("config.json", "model.safetensors.index.json")),
     "ming": Model("inclusionAI/Ming-3.0-tts-0.5b", "ffd36ab5764c39c7e5565dfed66a3aeeced58ab9",
@@ -66,7 +73,9 @@ MODELS = {
 def selected(site, config):
     return [name for name, enabled in (
         ("gemma", config.get("llm_backend") == "gemma" and site.get("GEMMA_DOWNLOAD") == "true"),
-        ("llm-tyrone" if stack.is_staging(config) else "llm", config.get("managed_llm", True)),
+        ("llm-tyrone" if stack.is_staging(config) else "llm", config.get("managed_llm", True) and not stack.is_gemma(config)),
+        ("gemma-mtp-target", config.get("managed_llm", True) and stack.is_gemma(config)),
+        ("gemma-mtp-assistant", config.get("managed_llm", True) and stack.is_gemma(config)),
         ("ming", site.get("SAHAYA_LOCAL_MING", "true") == "true"),
         ("qwen", site.get("SAHAYA_LOCAL_QWEN", "true") == "true"),
         ("enhance", site.get("SAHAYA_WITH_ENHANCEMENT") == "true"),
@@ -276,7 +285,7 @@ def provision(names):
         except HfHubHTTPError as error:
             code = error.response.status_code if error.response is not None else "unknown"
             raise SetupError(f"Hugging Face returned HTTP {code} for {model.repo}. Check repository access and any license approval, then retry.") from error
-        except httpx.TransportError:
+        except httpx.TransportError as error:
             raise SetupError(f"Network failure downloading {model.repo}. Check trusted registry connectivity and rerun to resume.") from error
         except OSError as error:
             raise SetupError(f"Could not access checkpoint data for {model.repo}: {error.strerror or error} ({error.filename or model.location}). Check free disk, quota and permissions; then rerun.") from error

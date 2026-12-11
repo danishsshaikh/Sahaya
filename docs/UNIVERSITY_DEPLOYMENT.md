@@ -205,7 +205,7 @@ Verify worker read access to references and Ming write access to its speaker emb
 
 ### vLLM context and concurrency
 
-New local Qwen configurations use vLLM 0.28.0 defaults for tensor parallelism (1), model-derived
+New local vLLM configurations use vLLM 0.28.0 defaults for tensor parallelism (1), model-derived
 context length, and scheduler capacity. Pipeline parallelism and the GPU memory utilization
 target remain explicit. Existing `tensor_parallel`, `max_context`, and `max_concurrent`
 overrides in `replicas.json` still apply. [vLLM 0.28.0 engine arguments](https://docs.vllm.ai/en/v0.28.0/configuration/engine_args/).
@@ -228,6 +228,33 @@ controls jobs in that worker, independent of direct gateway requests and vLLM ba
 When scaling speech services, each Ming and Qwen TTS operation uses one healthy worker for its
 reference preparation and synthesis. Enrollment data stays in shared app storage. Each
 Resemble Enhance worker uses the assigned GPU inside the app container or a CPU worker slot.
+
+### Gemma memory and metrics
+
+Gemma uses one device per instance. The pinned main and assistant files are mounted from the same
+verified cache for every instance. The 90% default memory budget leaves about 1.8 GiB on an
+18 GiB slice. Both models, KV cache and runtime buffers must fit. Use the opt-in context setting
+above if vLLM reports insufficient KV cache for the native context.
+
+The profile uses eager execution with native MTP and four speculative tokens. The pinned release
+still indexes suppressed draft tokens from a Python list during CUDA graph capture. The pinned
+Google target revision also contains the corrected vision metadata and quantization exclusions.
+[Upstream CUDA graph issue](https://github.com/vllm-project/vllm/issues/48503)
+[Pinned Gemma MTP implementation](https://github.com/vllm-project/vllm/blob/v0.28.0/vllm/model_executor/models/gemma4_mtp.py)
+
+After `deploy/sahaya verify`, inspect vLLM's native Prometheus counters per model container.
+Substitute the deployment name and the instance's port from `deploy/llm/replicas.json`.
+Run the same command with `docker exec` on Docker.
+
+```bash
+podman exec sahaya-vllm-1 python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8001/metrics").read().decode())' |
+  grep '^vllm:spec_decode_'
+```
+
+Gemma count changes use `deploy/sahaya apply`. CPU speech modes remain CPU and remote modes remain
+remote. To prepare a previously skipped local worker, stop the deployment, apply the updated counts,
+and run `deploy/sahaya install` to prepare its missing assets or images. Private recovery records
+are stored under `.models/config-backups`.
 
 ## Optional automatic startup with Quadlet
 

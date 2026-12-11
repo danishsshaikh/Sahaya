@@ -25,6 +25,12 @@ ROOT = Path(__file__).resolve().parent
 MODEL = "Qwen/Qwen3.8-27B-FP8"
 REVISION = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81"
 SNAPSHOT = f"models--Qwen--Qwen3.8-27B-FP8/snapshots/{REVISION}"
+GEMMA_PROFILE = "gemma-mtp"
+GEMMA_MODEL = "google/gemma-4-12B-it-qat-w4a16-ct"
+GEMMA_REVISION = "1d2c2d7f2466070e69d6fb3fd5ce9a7d75f2f6ee"
+GEMMA_ASSISTANT = "google/gemma-4-12B-it-qat-q4_0-unquantized-assistant"
+GEMMA_ASSISTANT_REVISION = "18934064dd4c5c6cc3621f6381e7d377fc8cb7bd"
+GEMMA_WEIGHT_BYTES = 11_100_000_000  # Approximate combined snapshot weights, before KV and runtime costs.
 PRODUCTION_IMAGE = "localhost/sahaya-vllm:0.28.0-nccl2.32.3"
 STAGING_PROFILE = "tyrone-t4"
 STAGING_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
@@ -44,14 +50,24 @@ def is_staging(config):
     return config.get("profile") == STAGING_PROFILE
 
 
+def is_gemma(config):
+    return config.get("profile") == GEMMA_PROFILE
+
+
 def model_name(config):
-    return STAGING_MODEL if is_staging(config) else MODEL
+    return GEMMA_MODEL if is_gemma(config) else STAGING_MODEL if is_staging(config) else MODEL
 
 
 def snapshot_path(config):
+    if is_gemma(config):
+        return f"models--{GEMMA_MODEL.replace('/', '--')}/snapshots/{GEMMA_REVISION}"
     if is_staging(config):
         return f"models--{STAGING_MODEL.replace('/', '--')}/snapshots/{STAGING_REVISION}"
     return SNAPSHOT
+
+
+def assistant_path():
+    return f"models--{GEMMA_ASSISTANT.replace('/', '--')}/snapshots/{GEMMA_ASSISTANT_REVISION}"
 
 
 def validate(config):
@@ -65,7 +81,8 @@ def validate(config):
         if type(value) is not int or not minimum <= value <= maximum:
             raise ValueError(f"{key} must be an integer from {minimum} to {maximum}")
     staging = is_staging(config)
-    if config.get("profile", "production") not in ("production", STAGING_PROFILE):
+    gemma = is_gemma(config)
+    if config.get("profile", "production") not in ("production", STAGING_PROFILE, GEMMA_PROFILE):
         raise ValueError("Unsupported serving profile")
     tp = config.get("tensor_parallel", 1)
     context = config.get("max_context")
@@ -75,6 +92,8 @@ def validate(config):
         raise ValueError('max_context must be a supported token count, "auto", or -1')
     if staging and (config["image"] != STAGING_IMAGE or config["pipeline_parallel"] != 1 or tp != 1):
         raise ValueError("Tyrone staging uses the pinned CUDA 12.9 image and one GPU per instance")
+    if gemma and (config["image"] != PRODUCTION_IMAGE or config["pipeline_parallel"] != 1 or tp != 1):
+        raise ValueError("Gemma QAT + MTP requires the pinned vLLM image and exactly one device per instance")
     # Attention head counts below apply to the pinned production checkpoint.
     if not staging and (24 % tp or (4 % tp and tp % 4)):
         raise ValueError("Tensor parallelism must partition 24 attention heads and 4 KV heads")
@@ -170,16 +189,27 @@ def replica_args(config, replica):
     args = [
         f"/weights/{snapshot_path(config)}", "--served-model-name", model_name(config),
         "--host", "0.0.0.0", "--port", str(replica["port"]),
-        "--pipeline-parallel-size", str(config["pipeline_parallel"]),
-        "--distributed-executor-backend", "mp", "--model-impl", "vllm", "--disable-custom-all-reduce",
+        "--model-impl", "vllm",
         "--cpu-offload-gb", "0",
         "--gpu-memory-utilization", str(config["gpu_memory_utilization"]),
         "--enable-auto-tool-choice",
     ]
+    if not is_gemma(config):
+        args += ["--pipeline-parallel-size", str(config["pipeline_parallel"]),
+                 "--distributed-executor-backend", "mp", "--disable-custom-all-reduce"]
     for key, option in (("tensor_parallel", "--tensor-parallel-size"), ("max_context", "--max-model-len"),
                         ("max_concurrent", "--max-num-seqs")):
-        if key in config:
+        if key in config and (key != "tensor_parallel" or not is_gemma(config)):
             args.extend((option, str(config[key])))
+    if is_gemma(config):
+        return args + [
+            "--quantization", "compressed-tensors", "--reasoning-parser", "gemma4",
+            "--tool-call-parser", "gemma4", "--enforce-eager",
+            "--chat-template", f"/weights/{snapshot_path(config)}/chat_template.jinja",
+            "--speculative-config", json.dumps({
+                "method": "mtp", "model": f"/weights/{assistant_path()}", "num_speculative_tokens": 4,
+            }),
+        ]
     if is_staging(config):
         return args + ["--dtype", "float16", "--attention-backend", "TRITON_ATTN",
                        "--enforce-eager", "--tool-call-parser", "hermes"]
@@ -190,11 +220,13 @@ def replica_args(config, replica):
 # Reports intentionally contain fixed messages and structured runtime facts.
 # Startup logs can include site paths or request data and stay local.
 REMEDIES = {
+    "context": "The requested context exceeds the available KV cache. Add memory or explicitly select vLLM --max-model-len auto or a supported token count.",
     "vram": 'Check free memory on each selected device. If the model context does not fit, add resources or explicitly select vLLM --max-model-len auto or a supported token count.',
     "visibility": "Compare allocated UUIDs with nvidia-ctk cdi list and CUDA visibility. Check OCI access, CDI spec and MIG layout.",
     "nccl": "Check the loaded NCCL library, CUDA driver and distinct MIG ranks. Run the probe with the same runtime and devices.",
     "driver": "Check NVIDIA driver and CUDA userspace compatibility, including CUDA driver API 13+ for multi-rank MIG.",
-    "architecture": "Check the pinned FP8 snapshot and the installed vLLM version for pipeline-parallel registration.",
+    "architecture": "Check both pinned checkpoints for Gemma MTP or the model registration for the selected Qwen profile.",
+    "mtp": "The pinned Gemma target and assistant must both load using native MTP. Review the private vLLM logs for the incompatibility.",
     "weights": "Verify the pinned model snapshot and read access to every shard in the container.",
     "timeout": "Check the local probe or startup logs for the stage that stalled, then verify GPU allocation and process limits.",
     "unknown": "Review the container logs locally for the startup exception. Share only redacted excerpts.",
@@ -204,7 +236,9 @@ REMEDIES = {
 def classify_failure(output):
     payload = output.lower()
     for category, terms in (
+        ("context", ("max seq len", "larger than the available kv cache memory")),
         ("vram", ("out of memory", "insufficient free vram", "free memory", "kv cache", "outofmemory")),
+        ("mtp", ("gemma4_mtp", "gemma mtp", "gemma4_unified_assistant", "vision_embedder.patch_dense")),
         ("visibility", ("cuda enumerated", "cannot identify cuda device", "unresolvable cdi", "no cuda gpus", "invalid device ordinal")),
         ("nccl", ("nccl error", "nccl warn", "nccl version", "nccl 2.31", "nccl backend", "nccl failure",
                   "nccl library", "libnccl.so", "point-to-point transfer", "all-reduce returned")),
@@ -248,20 +282,23 @@ def allocation_args(devices, keep_groups, aliases=None):
 
 def probe_replicas(run, engine, image, replicas, config, weights, keep_groups):
     for index, replica in enumerate(replicas, 1):
+        if replica is None:
+            continue
         ranks = len(replica["devices"])
-        replica["gpu_args"] = allocation_args(replica["devices"], keep_groups, config.get("cdi_devices"))
+        gpu_args = allocation_args(replica["devices"], keep_groups, config.get("cdi_devices"))
         probe = "sahaya-vllm-probe-" + secrets.token_hex(6)
         print(json.dumps({"replica": index, "check": "cuda_nccl_pp", "ranks": ranks}), flush=True)
         try:
             result = run(
                 "run", "--rm", "--name", probe, "--pull=never", "--network=none",
-                "--shm-size=4g", *replica["gpu_args"], *weights, "-e", "NCCL_SOCKET_IFNAME=lo",
+                "--shm-size=4g", *gpu_args, *weights, "-e", "NCCL_SOCKET_IFNAME=lo",
                 "--volume", f"{ROOT / 'gpu-probe.py'}:/gpu-probe.py:ro,z",
                 "--entrypoint", "python3", image,
                 "-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={ranks}",
                 "/gpu-probe.py", ",".join(replica["devices"]), f"/weights/{snapshot_path(config)}",
                 str(config["pipeline_parallel"]), str(config.get("max_context", "model")),
-                str(config["gpu_memory_utilization"]), config.get("profile", "production"), timeout=150, capture_output=True,
+                str(config["gpu_memory_utilization"]), config.get("profile", "production"),
+                *([f"/weights/{assistant_path()}"] if is_gemma(config) else []), timeout=150, capture_output=True,
             )
             probe_report(result.stdout)
             print(json.dumps({"replica": index, "check": "cuda_nccl_pp", "result": "pass"}))
@@ -296,20 +333,29 @@ def print_status(run, ids, instance="sahaya"):
         if name != gateway and (status != "running" or state.get("OOMKilled")
                                 or (state.get("Health") or {}).get("Status") != "healthy"):
             result = run("logs", "--tail", "80", identifier, capture_output=True, timeout=10, private_output=True)
-            code = "vram" if state.get("OOMKilled") else classify_failure(result.stdout + result.stderr)
+            output = result.stdout + result.stderr
+            code = "vram" if state.get("OOMKilled") else classify_failure(output)
             report.update(failure=code, action=REMEDIES[code])
+            if code == "context":
+                details = re.search(
+                    r"max seq len\s*\((\d{1,9})\),\s*\((\d{1,8}(?:\.\d{1,4})?) GiB KV cache is needed, "
+                    r"which is larger than the available KV cache memory\s*\((\d{1,8}(?:\.\d{1,4})?) GiB\)", output)
+                if details:
+                    report.update(context_tokens=int(details[1]), kv_required_gib=float(details[2]),
+                                  kv_available_gib=float(details[3]))
         print(json.dumps(report))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["build", "validate", "preflight", "start", "stop", "status", "config"])
+    parser.add_argument("action", choices=["build", "validate", "preflight", "start", "stop", "status", "config", "reconcile"])
     parser.add_argument("--config", type=Path, default=ROOT / "replicas.json")
     parser.add_argument("--engine", choices=["podman", "docker"], default="podman")
     parser.add_argument("--instance", default="sahaya")
     parser.add_argument("--oci-runtime", help="Optional configured Podman OCI runtime")
     parser.add_argument("--keep-groups", action="store_true", help="Use crun supplementary device groups")
     parser.add_argument("--replace-stopped", action="store_true", help="Recreate stopped containers owned by this stack")
+    parser.add_argument("--previous-config", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args.instance):
         parser.error("Use a lowercase deployment name with up to 32 letters, digits and hyphens.")
@@ -368,6 +414,13 @@ def main():
             return
         config = json.loads(args.config.read_text())
         replicas = validate(config)
+        reconciling = args.action == "reconcile"
+        if reconciling:
+            if not is_gemma(config) or args.previous_config is None:
+                raise ValueError("Gemma reconciliation requires the previous configuration")
+            previous = json.loads(args.previous_config.read_text())
+            if not is_gemma(previous):
+                raise ValueError("Gemma reconciliation cannot change serving profiles")
         if is_staging(config) and namespace == "sahaya":
             raise ValueError("Tyrone staging requires an isolated instance name")
         gateway = proxy_config(replicas, config["gateway_port"], namespace)
@@ -390,7 +443,9 @@ def main():
         except subprocess.CalledProcessError:
             raise ValueError("The configured vLLM image is missing. Run stack.py build or load the pinned image before preflight.") from None
         cache = (args.config.parent / config["cache_dir"]).resolve()
-        if not (cache / snapshot_path(config) / "model.safetensors.index.json").is_file():
+        required = ([cache / directory / "model.safetensors" for directory in (snapshot_path(config), assistant_path())]
+                    if is_gemma(config) else [cache / snapshot_path(config) / "model.safetensors.index.json"])
+        if not all(path.is_file() for path in required):
             raise ValueError("Download the selected pinned checkpoint before preflight")
         weights = [
             "--volume", f"{cache}:/weights:ro,z",
@@ -408,10 +463,10 @@ def main():
                 ids = names(label)
                 if ids:
                     run("rm", *ids)
-        if names(replica_label) or names(gateway_label):
+        if not reconciling and (names(replica_label) or names(gateway_label)):
             raise ValueError("Stop the existing LLM stack before running preflight or start")
         token = None
-        if args.action == "start":
+        if args.action in ("start", "reconcile"):
             token_file = (args.config.parent / config["token_file"]).resolve()
             if token_file.stat().st_mode & 0o077:
                 raise ValueError("The gateway token file must be private (chmod 600)")
@@ -424,7 +479,21 @@ def main():
         allocated = [device for replica in replicas for device in replica["devices"]]
         allocated.extend(config.get("reserved_devices", []))
         inventory.validate_allocations(devices, set(allocated), config.get("cdi_devices", {}))
-        probe_replicas(run, engine, config["image"], replicas, config, weights, args.keep_groups)
+        starting = replicas
+        replace_gateway = True
+        if reconciling:
+            def labelled(label, running=False):
+                return set(run("ps", *([] if running else ["--all"]), "--filter", f"label={label}",
+                               "--format", "{{.Names}}", capture_output=True).stdout.split())
+
+            prior_replicas = previous["replicas"]
+            keep = {f"{namespace}-vllm-{index}" for index, (old, new) in enumerate(zip(prior_replicas, replicas), 1)
+                    if old == new} & labelled(replica_label, running=True)
+            remove(sorted(labelled(replica_label) - keep))
+            starting = [None if f"{namespace}-vllm-{index}" in keep else member
+                        for index, member in enumerate(replicas, 1)]
+            replace_gateway = (prior_replicas != replicas or gateway_name not in labelled(gateway_label, running=True))
+        probe_replicas(run, engine, config["image"], starting, config, weights, args.keep_groups)
         if args.action == "preflight":
             return
 
@@ -438,19 +507,24 @@ def main():
                 if bool(settings.get("internal", settings.get("Internal"))) != internal:
                     raise ValueError(f"Network {name} has the wrong isolation setting")
         try:
-            for index, replica in enumerate(replicas, 1):
+            for index, replica in enumerate(starting, 1):
+                if replica is None:
+                    continue
                 health = ("python3 -c \"import urllib.request; "
                           f"urllib.request.urlopen('http://127.0.0.1:{replica['port']}/health', timeout=3)\"")
                 run("run", "-d", "--pull=never", "--restart=unless-stopped",
                     "--name", f"{namespace}-vllm-{index}", "--label", replica_label,
                     "--health-cmd", health,
                     "--health-interval", "10s", "--health-timeout", "5s", "--health-start-period", "360s",
-                    "--network", backend_network, "--shm-size=4g", *replica["gpu_args"], *weights,
+                    "--network", backend_network, "--shm-size=4g",
+                    *allocation_args(replica["devices"], args.keep_groups, config.get("cdi_devices")), *weights,
                     "--volume", f"{namespace}-vllm-cache-{index}:/root/.cache/vllm",
                     "-e", "VLLM_CACHE_ROOT=/root/.cache/vllm",
                     "-e", "VLLM_API_KEY", config["image"], *replica_args(config, replica),
                     env={**os.environ, "VLLM_API_KEY": token})
             # The generated gateway configuration contains no credentials.
+            if not replace_gateway:
+                return
             config_path = args.config.resolve().with_suffix(".haproxy.cfg")
             with tempfile.NamedTemporaryFile(mode="w", dir=config_path.parent, delete=False) as file:
                 file.write(gateway)
@@ -460,13 +534,16 @@ def main():
                 "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z",
                 "--entrypoint", "haproxy", HAPROXY, "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg")
             publish = f"{config['gateway_bind']}:{config['gateway_port']}:{config['gateway_port']}"
+            if reconciling:
+                remove(names(gateway_label))
             run("run", "-d", "--pull=never", "--restart=unless-stopped",
                 "--name", gateway_name, "--label", gateway_label,
                 "--network", client_network, "--network", backend_network, "-p", publish,
                 "--volume", f"{config_path}:/usr/local/etc/haproxy/haproxy.cfg:ro,z", HAPROXY)
         except (subprocess.SubprocessError, OSError):
-            remove(names(gateway_label))
-            remove(names(replica_label))
+            if not reconciling:
+                remove(names(gateway_label))
+                remove(names(replica_label))
             raise
     except subprocess.SubprocessError as error:
         if diagnostics:

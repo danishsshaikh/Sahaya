@@ -4,12 +4,16 @@ import json
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 import acceptance
 from acceptance import RejectRedirects, gateway_request
+import stack
 from stack import (
     MODEL, classify_failure, print_status, probe_replicas, proxy_config, replica_args, validate,
     inventory, STAGING_IMAGE, STAGING_MODEL, STAGING_PROFILE, snapshot_path,
@@ -58,6 +62,100 @@ class StackValidation(unittest.TestCase):
         self.assertEqual(args[args.index("--dtype") + 1], "float16")
         self.assertNotIn("--quantization", args)
         self.assertEqual(args[args.index("--cpu-offload-gb") + 1], "0")
+
+    def test_gemma_pins_native_mtp_without_overriding_scheduler_or_context(self):
+        self.config.update(profile=stack.GEMMA_PROFILE, pipeline_parallel=1)
+        self.config["replicas"][0]["devices"] = [device(1)]
+        replica, = validate(self.config)
+        args = replica_args(self.config, replica)
+        self.assertEqual(args[0], "/weights/" + snapshot_path(self.config))
+        self.assertIn(stack.GEMMA_REVISION, args[0])
+        self.assertEqual(json.loads(args[args.index("--speculative-config") + 1]), {
+            "method": "mtp", "model": "/weights/" + stack.assistant_path(), "num_speculative_tokens": 4,
+        })
+        self.assertIn(stack.GEMMA_ASSISTANT_REVISION, stack.assistant_path())
+        self.assertIn("--enforce-eager", args)
+        for flag in ("--pipeline-parallel-size", "--tensor-parallel-size", "--max-model-len", "--max-num-seqs"):
+            self.assertNotIn(flag, args)
+        overrides = replica_args({**self.config, "max_context": "auto", "max_concurrent": 7}, replica)
+        self.assertEqual(overrides[overrides.index("--max-model-len") + 1], "auto")
+        self.assertEqual(overrides[overrides.index("--max-num-seqs") + 1], "7")
+        for key in ("pipeline_parallel", "tensor_parallel"):
+            with self.assertRaisesRegex(ValueError, "exactly one device"):
+                validate({**self.config, key: 2})
+
+    def test_gemma_verification_exercises_schema_reasoning_and_auto_tool_calls(self):
+        seen = []
+
+        def response(_opener, _url, _token, path, payload):
+            if path == "/models":
+                return io.BytesIO(json.dumps({"data": [{"id": stack.GEMMA_MODEL}]}).encode())
+            if payload.get("stream"):
+                return io.BytesIO(b'data: {"choices":[{"delta":{"content":"Answer"}}],"usage":{"completion_tokens":2}}\n'
+                                  b'data: [DONE]\n')
+            message = {"content": "An answer"}
+            if payload.get("response_format"):
+                seen.append("schema")
+                message["content"] = '{"answer":42}'
+            if payload.get("chat_template_kwargs"):
+                seen.append("reasoning")
+                self.assertTrue(payload["chat_template_kwargs"]["enable_thinking"])
+                message["reasoning"] = "Mocked reasoning"
+            if payload.get("tools"):
+                self.assertEqual(payload["tool_choice"], "auto")
+                seen.append("tool")
+                message["tool_calls"] = [{"function": {"name": "lookup", "arguments": '{"answer":42}'}}]
+            return io.BytesIO(json.dumps({"choices": [{"message": message}]}).encode())
+
+        args = SimpleNamespace(base_url="http://127.0.0.1:8000/v1", model=stack.GEMMA_MODEL,
+                               token_file=None, container=None, concurrency=1)
+        with (patch.object(acceptance, "gateway_request", side_effect=response),
+              patch.dict("os.environ", {"SAHAYA_ACCEPTANCE_TOKEN": "fixture"}),
+              redirect_stdout(io.StringIO())):
+            acceptance.run_checks(args)
+        self.assertEqual(seen, ["schema", "reasoning", "tool"])
+
+    def test_gemma_reconcile_removes_surplus_and_keeps_running_model(self):
+        self.config.update(profile=stack.GEMMA_PROFILE, pipeline_parallel=1, cache_dir=".")
+        self.config["replicas"][0]["devices"] = [device(1)]
+        old = {**self.config, "replicas": [*self.config["replicas"], {"port": 8002, "devices": [device(2)]}]}
+        calls = []
+
+        def run(command, **kwargs):
+            args = command[1:]
+            calls.append(args)
+            output = ""
+            if args[0] == "ps":
+                output = "sahaya-vllm-1\nsahaya-vllm-2" if "replica" in args[-3] else "gateway-id"
+            elif args[:2] == ["network", "inspect"]:
+                output = json.dumps([{"Internal": args[-1].endswith("-backend")}])
+            return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            current = root / "replicas.json"
+            current.write_text(json.dumps(self.config))
+            previous = root / "previous.json"
+            previous.write_text(json.dumps(old))
+            token = root / "gateway-token"
+            token.write_text("x" * 64)
+            token.chmod(0o600)
+            for name in (snapshot_path(self.config), stack.assistant_path()):
+                location = root / name
+                location.mkdir(parents=True)
+                (location / "model.safetensors").touch()
+            records = {device(1).lower(): inventory.Device(device(1), "MIG", "0:0",
+                       aliases=[inventory.PREFIX + device(1)])}
+            arguments = ["stack.py", "reconcile", "--engine", "docker", "--config", str(current),
+                         "--previous-config", str(previous)]
+            with (patch.object(sys, "argv", arguments), patch.object(stack, "diagnostics", None),
+                  patch.object(stack.subprocess, "run", side_effect=run),
+                  patch.object(inventory, "discover", return_value=records), patch.object(stack, "probe_replicas") as probe):
+                stack.main()
+                self.assertEqual(probe.call_args.args[3], [None])
+        self.assertIn(["rm", "-f", "sahaya-vllm-2"], calls)
+        self.assertFalse(any("sahaya-vllm-1" in command for command in calls))
+        self.assertTrue(any("--name" in command and "sahaya-llm-gateway" in command for command in calls))
 
     def test_requires_exact_distinct_cdi_uuids(self):
         for invalid in [[], [device(0)] * 4, ["all", device(1), device(2), device(3)]]:
@@ -146,6 +244,21 @@ class StackValidation(unittest.TestCase):
             print_status(run, ["fixture"])
         self.assertEqual(json.loads(report.getvalue())["failure"], "vram")
         self.assertNotIn(secret, report.getvalue())
+
+    def test_status_reports_measured_context_fit_without_raw_logs(self):
+        def run(action, *_args, **_kwargs):
+            output = ('/sahaya-vllm-1 {"Status":"exited"}' if action == "inspect" else
+                      "max seq len (262144), (4.26 GiB KV cache is needed, which is larger than "
+                      "the available KV cache memory (3.12 GiB). private-details")
+            return subprocess.CompletedProcess([], 0, stdout=output, stderr="")
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            print_status(run, ["fixture"])
+        report = json.loads(output.getvalue())
+        self.assertEqual((report["failure"], report["context_tokens"]), ("context", 262144))
+        self.assertEqual((report["kv_required_gib"], report["kv_available_gib"]), (4.26, 3.12))
+        self.assertNotIn("private-details", output.getvalue())
 
     def test_acceptance_request_never_forwards_auth_on_redirect(self):
         class Opener:

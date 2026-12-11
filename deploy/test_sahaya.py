@@ -224,24 +224,16 @@ esac
         eof = self.execute((), succeeds=False)
         self.assertIn("Input ended", eof)
         self.assertNotIn("installation declined", eof)
-        fixture = self.root / "test-gemma.gguf"
-        fixture.write_bytes(b"GGUF" + (3).to_bytes(4, "little") + (1).to_bytes(8, "little") + bytes(8))
-        choices = ("maybe", " Y ", "2", "2", str(fixture), "c", "", "g", "", "2", "YeS", "c", "",
-                   "Y", "", "", "example.edu", "YES")
-        output = self.execute(choices)
+        choices = ("maybe", " Y ", "1", "1", "c", "", "g", "", "2", "YeS", "c", "",
+                   "", "example.edu", "YES")
+        output = self.execute(choices, "--instance", "sahaya-nft-stage", "--profile", "tyrone-t4")
         self.assertIn("Please enter yes or no", output)
-        self.assertIn("Gemma with llama.cpp", output)
-        self.assertIn("Unallocated pool devices: " + device(100, "GPU"), output)
+        self.assertIn("Qwen with vLLM", output)
         self.assertTrue((self.root / ".models/tools/nft/usr/sbin/nft").is_file())
         site = self.read_settings()
-        self.assertEqual(site["OPENAI_BASE_URL"], "http://llama-gemma:8080/v1")
-        self.assertEqual(site["GEMMA_GGUF_PATH"], str(fixture.resolve()))
         self.assertEqual(site["QWEN3_TTS_DTYPE"], "float16")
         config = json.loads(self.replicas.read_text())
-        self.assertEqual(config["llm_backend"], "gemma")
-        self.assertEqual(config["shared_devices"], [device(101, "GPU")])
         self.assertEqual(config["reserved_devices"], [device(101, "GPU")])
-        self.assertNotIn("gemma", cli.assets.selected(site, config))
         self.assertEqual(stat.S_IMODE(self.token.stat().st_mode), 0o600)
         before = self.snapshot()
         self.execute()
@@ -348,6 +340,78 @@ esac
         self.assertEqual(self.snapshot()[self.token], before[self.token])
         self.assertEqual(json.loads(self.replicas.read_text()),
                          {**config, "pipeline_parallel": 2})
+
+    def test_gemma_defaults_to_six_single_device_instances_and_keeps_speech_prompts(self):
+        self.set_inventory(slots=10)
+        output = self.execute(["2", "", "g", "", "9", "g", "", "10", "g", "", "11", "", "example.edu", "y"])
+        self.assertIn("Number of Gemma LLM instances [6]", output)
+        self.assertIn("Ming device number", output)
+        self.assertIn("Qwen TTS device number", output)
+        self.assertIn("Resemble Enhance device number", output)
+        self.assertNotIn("Pipeline parallel size", output)
+        self.assertNotIn("Gemma device number", output)
+        config = json.loads(self.replicas.read_text())
+        self.assertEqual(config["profile"], cli.stack.GEMMA_PROFILE)
+        self.assertEqual([member["devices"] for member in config["replicas"]], [[device(n)] for n in range(1, 7)])
+        self.assertEqual(config["instance_counts"], {"gemma": 6, "ming": 1, "qwen": 1, "enhance": 1})
+        self.assertEqual(self.read_settings()["OPENAI_BASE_URL"], "http://sahaya-llm-gateway:8000/v1")
+        self.assertEqual(cli.assets.selected(self.read_settings(), config)[:2], ["gemma-mtp-target", "gemma-mtp-assistant"])
+
+    def test_apply_reallocates_surplus_gemma_gpu_and_preserves_credentials(self):
+        self.set_inventory(slots=10)
+        self.execute(["2", "7", "g", "", "10", "g", "", "11", "g", "", "12", "", "example.edu", "y"])
+        before = self.snapshot()
+        config = json.loads(self.replicas.read_text())
+        config["instance_counts"].update(gemma=6, ming=2)
+        self.replicas.write_text(json.dumps(config))
+        self.execute(action="apply")
+        updated = json.loads(self.replicas.read_text())
+        self.assertEqual(updated["replicas"], config["replicas"][:6])
+        self.assertEqual(updated["voice_instances"]["ming"], [device(8), device(7)])
+        self.assertEqual(updated["voice_instances"]["qwen"], config["voice_instances"]["qwen"])
+        self.assertEqual(updated["voice_instances"]["enhance"], config["voice_instances"]["enhance"])
+        self.assertEqual(self.read_settings()["SAHAYA_MING_ENDPOINTS"], "http://ming3-tts:8773,http://ming3-tts-2:8773")
+        self.assertEqual(self.snapshot()[self.token], before[self.token])
+        self.assertIn("already configured", self.execute(action="apply"))
+        updated["instance_counts"].update(gemma=7, ming=1)
+        self.replicas.write_text(json.dumps(updated))
+        self.execute(action="apply")
+        self.assertEqual(json.loads(self.replicas.read_text())["replicas"], config["replicas"])
+
+    def test_apply_rejects_insufficient_resources_before_publishing(self):
+        self.set_inventory()
+        self.execute(["2", "3", "g", "", "6", "s", "s", "", "example.edu", "y"])
+        config = json.loads(self.replicas.read_text())
+        config["instance_counts"]["ming"] = 2
+        self.replicas.write_text(json.dumps(config))
+        before = self.snapshot()
+        self.assertIn("Insufficient authorized GPU", self.execute(action="apply", succeeds=False))
+        self.assertEqual(before, self.snapshot())
+
+    def test_live_apply_restores_configuration_after_worker_failure(self):
+        self.set_inventory()
+        self.execute(["2", "3", "g", "", "6", "s", "s", "", "example.edu", "y"])
+        config = json.loads(self.replicas.read_text())
+        config["instance_counts"].update(gemma=2, ming=2)
+        self.replicas.write_text(json.dumps(config))
+        original = {path: path.read_bytes() for path in (self.replicas, self.site, self.environment, self.token)}
+        devices = {uuid.lower(): cli.inventory.Device(uuid, "MIG", alias.rsplit("=", 1)[1], aliases=[alias])
+                   for uuid, alias in config["cdi_devices"].items()}
+        running = set(cli.services(self.read_settings(), config, "podman").values())
+        paths = dict(ROOT=self.root, REPLICAS=self.replicas, SITE=self.site, ENV=self.environment, TOKEN=self.token)
+        with (patch.multiple(cli, **paths), patch.object(cli, "discover_devices", return_value=devices),
+              patch.object(cli, "active_names", return_value=running), patch.object(cli.installer, "check_engine"),
+              patch.object(cli.assets, "pending", return_value=[]), patch.object(cli, "images_ready", return_value=True),
+              patch.object(cli, "app_image_current", return_value=True),
+              patch.object(cli, "apply_runtime", side_effect=[cli.SetupError("worker failed"), None]) as runtime):
+            with self.assertRaisesRegex(cli.SetupError, "worker failed"):
+                cli.apply_counts(None)
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+        forward, reverse = runtime.call_args_list
+        self.assertEqual(forward.args[:2], (reverse.args[1], reverse.args[0]))
+        backups = list((self.root / ".models/config-backups").glob("scale-rolled-back-*.json"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
 
     def test_recovery_backs_up_invalid_config_and_keeps_site_credentials(self):
         self.set_inventory(mig=False)
@@ -532,10 +596,14 @@ class Validation(unittest.TestCase):
                 self.assertEqual((model.snapshot / cached.name).stat().st_ino, stats.st_ino)
                 self.assertEqual(cached.read_bytes(), b"fixture")
 
-    def test_gemma_selection_excludes_projection_and_draft_artifacts(self):
-        self.assertTrue(cli.gemma_checkpoint_name(Path("model-Q4.gguf")))
-        self.assertFalse(cli.gemma_checkpoint_name(Path("gemma-assistant-MTP-Q8.gguf")))
-        self.assertFalse(cli.gemma_checkpoint_name(Path("mmproj-gemma.gguf")))
+    def test_legacy_gemma_gguf_is_still_supported(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = Path(temp) / "old-gemma.gguf"
+            fixture.write_bytes(b"GGUF" + (3).to_bytes(4, "little") + (1).to_bytes(8, "little") + bytes(8))
+            self.assertEqual(cli.gemma_path(fixture), fixture.resolve())
+        old = {"managed_llm": False, "llm_backend": "gemma"}
+        self.assertIn("gemma", cli.assets.selected({"GEMMA_DOWNLOAD": "true"}, old))
+        self.assertEqual(cli.services({}, old, "podman")["AI model"], "sahaya-llama-gemma")
 
     def test_interrupted_download_resumes_and_verified_snapshot_is_reused(self):
         payload = b"fixture checkpoint"

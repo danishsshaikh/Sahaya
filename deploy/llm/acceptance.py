@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from stack import MODEL, diagnostics
+from stack import GEMMA_MODEL, MODEL, diagnostics
 
 
 class CheckFailure(Exception):
@@ -152,7 +152,7 @@ def run_checks(args):
     }))
     if json.loads(reply["content"]) != {"answer": 42}:
         raise CheckFailure("Unexpected structured response")
-    if args.model == MODEL:
+    if args.model in (MODEL, GEMMA_MODEL):
         announce("reasoning")
         reply = generate(payload("Think through what 11 times 13 is, then answer.",
                                  max_tokens=1024, chat_template_kwargs={"enable_thinking": True}))
@@ -163,7 +163,7 @@ def run_checks(args):
     reply = generate(payload(
         "Call lookup with answer 42.",
         tools=[{"type": "function", "function": function}],
-        tool_choice={"type": "function", "function": {"name": "lookup"}},
+        tool_choice="auto" if args.model == GEMMA_MODEL else {"type": "function", "function": {"name": "lookup"}},
     ))
     if not any(call["function"]["name"] == "lookup" and
                json.loads(call["function"]["arguments"]) == {"answer": 42}
